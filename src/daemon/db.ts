@@ -4,7 +4,12 @@ import Database from "better-sqlite3";
 import { DATA_DIR, DB_PATH } from "../common/paths.js";
 import type { ChatSummary, StoredMessage } from "../common/ipcProtocol.js";
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+// Sensitive data (WhatsApp credentials and plaintext message history) lives
+// under data/. Create it owner-only and inherit 0600 for all files written by
+// the daemon (auth state, SQLite DB/WAL, QR image).
+process.umask(0o077);
+fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+fs.chmodSync(DATA_DIR, 0o700);
 
 export const db = new Database(DB_PATH);
 db.pragma("journal_mode = WAL");

@@ -1,12 +1,16 @@
 /**
  * WhatsApp connection via Baileys.
  *
- * SAFETY INVARIANT: this module only ever calls read-side Baileys APIs
- * (connecting, listening to events, and `fetchMessageHistory` for backfill).
- * It must never call `sock.sendMessage`, `sock.sendPresenceUpdate` with
- * writes, `sock.readMessages` (receipts), reaction/edit/delete APIs, or any
- * other method that mutates WhatsApp state. Do not add such a call here or
- * anywhere else in this codebase — see README.md "No-send guarantee".
+ * SAFETY INVARIANT: application code never sends messages or mutates message
+ * content. It only calls `makeWASocket`, subscribes to events, reads
+ * `sock.user`, fetches the latest WA Web version, and requests an app-state
+ * resync (`resyncAppState`). Do not add `sock.sendMessage`, read receipts
+ * (`sock.readMessages`), reactions, edits, deletes, or any other outbound
+ * message API here or anywhere else in this codebase.
+ *
+ * Baileys itself still sends protocol-level acks/delivery receipts for
+ * incoming messages and a presence update on connect. Those are not message
+ * sends or read receipts. See README.md "No-send guarantee".
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -61,9 +65,11 @@ export class WhatsAppClient {
       auth: state,
       version,
       logger: logger.child({ mod: "baileys" }),
-      // Read-only: we intentionally do not set markOnlineOnConnect behavior
-      // beyond the library default, and we never mark chats/messages as
-      // read (no receipt calls are made anywhere in this codebase).
+      // Don't advertise as online while the reader is connected. Baileys
+      // still sends an "unavailable" presence update and automatic delivery/
+      // history-sync receipts at the protocol level; app code never marks
+      // chats/messages as read (no readMessages calls anywhere).
+      markOnlineOnConnect: false,
       syncFullHistory: false,
       // Baileys defaults this to `() => !!syncFullHistory`, which with the
       // line above skips *every* history-sync notification (logged as

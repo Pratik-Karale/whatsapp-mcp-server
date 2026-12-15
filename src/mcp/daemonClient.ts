@@ -62,9 +62,9 @@ async function daemonIsAlive(): Promise<boolean> {
 }
 
 function spawnDaemon(): void {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
   const daemonEntry = path.resolve(here, "..", "daemon", "index.js");
-  const logFd = fs.openSync(DAEMON_LOG_PATH, "a");
+  const logFd = fs.openSync(DAEMON_LOG_PATH, "a", 0o600);
   const child = spawn(process.execPath, [daemonEntry], {
     cwd: REPO_ROOT,
     detached: true,

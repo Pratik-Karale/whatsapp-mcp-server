@@ -21,11 +21,14 @@
     "@modelcontextprotocol/sdk": "^1.12.0",
     "@types/qrcode": "^1.5.6",
     "baileys": "^6.7.24",
-    "better-sqlite3": "^11.10.0",
+    "better-sqlite3": "^13.2.0",
     "pino": "^9.6.0",
     "qrcode": "^1.5.4",
     "qrcode-terminal": "^0.12.0",
-    "zod": "^3.24.1"
+    "zod": "^4.6.7"
+  },
+  "overrides": {
+    "libsignal": "6.0.0"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.11",
@@ -33,5 +36,11 @@
     "@types/qrcode-terminal": "^0.12.2",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3"
+  },
+  "allowScripts": {
+    "baileys@6.7.24": true,
+    "esbuild@0.28.2": true,
+    "protobufjs@7.6.6": true,
+    "better-sqlite3@13.2.0": true
   }
 }

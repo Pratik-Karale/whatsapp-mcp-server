@@ -1,21 +1,26 @@
 # whatsapp-mcp (read-only)
 
 A local MCP (Model Context Protocol) server that lets an AI agent **search and
-read** your own WhatsApp message history. It cannot send, delete, edit,
-react to, or otherwise modify anything on WhatsApp.
+read** your own WhatsApp message history. Application code never sends
+messages, deletes, edits, reacts, or marks chats read.
 
 ## No-send guarantee
 
-This is a structural guarantee, not a prompt-level restriction:
+This is a structural guarantee about application code, not a prompt-level
+restriction:
 
-- The only Baileys (WhatsApp protocol library) calls made anywhere in this
-  codebase are `makeWASocket(...)`, `sock.ev.on(...)` (subscribing to
-  incoming events), and reading `sock.user`. See
-  [`src/daemon/whatsapp.ts`](src/daemon/whatsapp.ts).
+- Application code only calls `makeWASocket(...)`, `useMultiFileAuthState`,
+  `fetchLatestBaileysVersion`, `sock.ev.on(...)` (subscribing to incoming
+  events), reads `sock.user`, and requests an app-state resync via
+  `sock.resyncAppState(...)`. See [`src/daemon/whatsapp.ts`](src/daemon/whatsapp.ts).
 - There is no call to `sock.sendMessage`, `sendPresenceUpdate`,
   `readMessages`/receipts, reactions, edits, deletes, group mutations, or any
-  other write-capable Baileys method, anywhere in `src/`. Nothing imports or
-  wires up such a call.
+  other outbound message or content-mutating Baileys method, anywhere in
+  `src/`. Nothing imports or wires up such a call.
+- Baileys itself still sends protocol-level acknowledgements/delivery receipts
+  for incoming messages and an `unavailable` presence update on connect
+  (`markOnlineOnConnect` is disabled). Those are not message sends or read
+  receipts; no `readMessages` call is made, so chats are not marked read.
 - The MCP server exposes **exactly five tools** (`list_chats`,
   `get_messages`, `search_messages`, `link_status`, `sync_now`), all of
   which only read from the local SQLite database or report connection
@@ -258,9 +263,10 @@ write-capable code path.
 ## Data storage
 
 Messages are stored in `data/messages.db` (SQLite, with an FTS5 index for
-search). `data/`, `node_modules/`, and `dist/` are all gitignored — nothing
-under `data/` (session credentials, message history, auth token) is ever
-committed.
+search). The daemon creates `data/` owner-only and runs with umask `077`, so
+stored credentials, the database, logs, and QR images are mode `0600`.
+`data/`, `node_modules/`, and `dist/` are all gitignored — nothing under
+`data/` (session credentials, message history, auth token) is ever committed.
 
 ## Why no send capability
 
