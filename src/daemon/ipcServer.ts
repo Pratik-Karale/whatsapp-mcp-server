@@ -66,6 +66,19 @@ function optionalColor(params: Record<string, unknown>): number | undefined {
   return params.color;
 }
 
+function optionalOrderIndex(params: Record<string, unknown>): number | undefined {
+  if (params.orderIndex === undefined) return undefined;
+  if (
+    typeof params.orderIndex !== "number" ||
+    !Number.isInteger(params.orderIndex) ||
+    params.orderIndex < 0 ||
+    params.orderIndex > 100000
+  ) {
+    throw new Error("orderIndex must be an integer between 0 and 100000");
+  }
+  return params.orderIndex;
+}
+
 function optionalChatIds(params: Record<string, unknown>): string[] | undefined {
   if (params.chatIds === undefined) return undefined;
   if (
@@ -143,7 +156,8 @@ function buildHandlers(wa: WhatsAppClient): Record<IpcMethod, Handler> {
       const name =
         params.name === undefined ? undefined : requireString(params, "name");
       const color = optionalColor(params);
-      return wa.updateList(listId, { name, color });
+      const orderIndex = optionalOrderIndex(params);
+      return wa.updateList(listId, { name, color, orderIndex });
     },
 
     delete_list: (params) => wa.deleteList(requireString(params, "listId")),

@@ -218,7 +218,7 @@ function registerTools(server: McpServer): void {
     "update_list",
     {
       description:
-        "Rename and/or recolor an existing WhatsApp List. Writes only List/label metadata; never sends or edits messages.",
+        "Rename, recolor, and/or reorder an existing WhatsApp List. Writes only List/label metadata; never sends or edits messages.",
       inputSchema: {
         listId: z.string().min(1).describe("List id (from list_lists or create_list)."),
         name: z.string().min(1).optional().describe("New list name."),
@@ -229,6 +229,13 @@ function registerTools(server: McpServer): void {
           .max(19)
           .optional()
           .describe("New color id from 0 to 19."),
+        orderIndex: z
+          .number()
+          .int()
+          .min(0)
+          .max(100000)
+          .optional()
+          .describe("New sort position (ascending orderIndex; lower appears first)."),
       },
     },
     async (args) => {

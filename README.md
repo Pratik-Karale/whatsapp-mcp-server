@@ -300,7 +300,7 @@ Notes:
 | `sync_now` | Flush/checkpoint the local database and report current chat/message counts. |
 | `list_lists` | List mirrored WhatsApp Lists with id, name, color, type, order index, active/immutable flags, and chat count. |
 | `create_list` | Create a custom List (name, optional color `0-19`, optional initial `chatIds`) and sync it to WhatsApp. |
-| `update_list` | Rename and/or recolor a List. |
+| `update_list` | Rename, recolor, and/or reorder a List (`name`, `color`, optional `orderIndex`). |
 | `delete_list` | Delete a user-created List and its chat memberships. |
 | `add_chat_to_list` | Add an existing chat to a user-created List. |
 | `remove_chat_from_list` | Remove a chat from a user-created List. |

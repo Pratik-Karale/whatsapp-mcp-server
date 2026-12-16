@@ -492,14 +492,20 @@ export class WhatsAppClient {
 
   async updateList(
     listId: string,
-    input: { name?: string; color?: number }
+    input: { name?: string; color?: number; orderIndex?: number }
   ): Promise<ChatListSummary> {
     const existing = this.requireEditableList(listId);
     const hasName = input.name !== undefined;
     const hasColor = input.color !== undefined;
-    if (!hasName && !hasColor) throw new Error("Provide at least one of name or color");
+    const hasOrderIndex = input.orderIndex !== undefined;
+    if (!hasName && !hasColor && !hasOrderIndex) {
+      throw new Error("Provide at least one of name, color, or orderIndex");
+    }
     const name = hasName ? normalizeListName(input.name) : existing.name;
     const color = hasColor ? normalizeListColor(input.color) : existing.color ?? 0;
+    const orderIndex = hasOrderIndex
+      ? normalizeListOrderIndex(input.orderIndex)
+      : existing.orderIndex;
     const sock = this.requireOpenSocket();
     const edit = {
       id: existing.id,
@@ -507,7 +513,7 @@ export class WhatsAppClient {
       color,
       predefinedId: existing.predefinedId,
       type: existing.type ?? LIST_TYPE_CUSTOM,
-      orderIndex: existing.orderIndex,
+      orderIndex,
       isActive: existing.isActive,
       isImmutable: existing.isImmutable,
     };
@@ -682,6 +688,20 @@ const MAX_LIST_COLOR = 19;
 function normalizeListColor(raw: unknown): number {
   if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > MAX_LIST_COLOR) {
     throw new Error(`List color must be an integer between 0 and ${MAX_LIST_COLOR}`);
+  }
+  return raw;
+}
+
+const MAX_LIST_ORDER_INDEX = 100000;
+
+function normalizeListOrderIndex(raw: unknown): number {
+  if (
+    typeof raw !== "number" ||
+    !Number.isInteger(raw) ||
+    raw < 0 ||
+    raw > MAX_LIST_ORDER_INDEX
+  ) {
+    throw new Error(`List orderIndex must be an integer between 0 and ${MAX_LIST_ORDER_INDEX}`);
   }
   return raw;
 }
