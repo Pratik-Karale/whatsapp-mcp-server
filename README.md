@@ -42,6 +42,26 @@ grep -rniE "sendMessage|sendReaction|deleteMessage|chatModify|groupAdd|relayMess
 This should only ever match comments describing the invariant, never a
 function call.
 
+## Network access and logging
+
+- The daemon talks to WhatsApp servers over a TLS WebSocket and fetches media
+  only when WhatsApp serves it. It does not run a listening TCP port in the
+  default Unix-socket mode.
+- On startup and reconnect, `fetchLatestBaileysVersion()` makes one
+  unauthenticated HTTPS `GET` to
+  `https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/src/Defaults/baileys-version.json`
+  (GitHub) to read the current WhatsApp Web version, falling back to the
+  bundled default if that fails. No account, message, or usage data is sent
+  in that request; it is the only non-WhatsApp destination.
+- The MCP shim makes no network connections; it only talks to the daemon over
+  the local IPC socket (or configured TCP IPC host) and to its MCP client over
+  stdio.
+- Baileys' own logger is silenced because at info/debug level it writes full
+  protocol nodes (registration keys, QR codes, JIDs, message keys, and error
+  payloads) to logs. The pairing QR is written only to `data/latest-qr.png`
+  (mode `0600`) and is not printed to the terminal or journal. Application
+  logs contain connection status and counts only.
+
 ## Architecture
 
 WhatsApp (via Baileys) requires a persistent WebSocket connection to receive
@@ -123,12 +143,15 @@ npm run build
 
 ### First-run pairing (do this once)
 
-1. Start the daemon directly so you can see the QR code:
+1. Start the daemon:
    ```bash
    npm run daemon
    ```
-2. A QR code will print in the terminal. Open WhatsApp on your phone →
-   **Settings/Linked devices → Link a device**, and scan it.
+2. While waiting for pairing, the current QR code is written to
+   `data/latest-qr.png` (mode `0600`, directory `0700`) and refreshed
+   automatically. Open the image and scan it with WhatsApp on your phone →
+   **Settings/Linked devices → Link a device**. The QR is not printed to the
+   terminal or written to logs.
 3. Once linked, the daemon logs that the connection is open and begins
    syncing chat/message history into `data/messages.db`. The session is
    persisted under `data/auth/` (gitignored) so you won't need to re-scan on
@@ -178,7 +201,8 @@ cp .env.example .env
 # registered as this server's MCP client credential — keep it unchanged
 # across redeploys or every registered client breaks).
 docker compose up -d --build
-docker compose logs -f whatsapp-daemon   # first run only: scan the QR code
+docker compose logs -f whatsapp-daemon   # connection status
+# First run only: scan data/latest-qr.png while the daemon waits for pairing.
 ```
 
 `.env` is gitignored — real tokens never get committed. `./data` is bind-
@@ -243,9 +267,9 @@ Notes:
   "MCP client transport modes" above for the mcp-server's own HTTP env
   vars (`WHATSAPP_MCP_TRANSPORT`, `WHATSAPP_MCP_HTTP_PORT`,
   `WHATSAPP_MCP_HTTP_TOKEN`).
-- First-run pairing (the QR code step) still needs to happen against the
-  daemon container's logs — run `docker logs -f whatsapp-daemon` after
-  starting it the first time.
+- First-run pairing (the QR code step) uses the daemon's `data/latest-qr.png`
+  on the host bind mount (`./data/latest-qr.png`). The QR is refreshed while
+  pairing is pending and is never written to container logs.
 
 ## Tools
 

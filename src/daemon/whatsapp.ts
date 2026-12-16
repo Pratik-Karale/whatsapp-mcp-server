@@ -26,7 +26,6 @@ import {
   normalizeMessageContent,
 } from "baileys";
 import { Boom } from "@hapi/boom";
-import qrcodeTerminal from "qrcode-terminal";
 import QRCode from "qrcode";
 import pino from "pino";
 import { AUTH_DIR, DATA_DIR } from "../common/paths.js";
@@ -34,6 +33,10 @@ import { insertMessage, upsertChat, upsertContact } from "./db.js";
 import type { LinkStatus } from "../common/ipcProtocol.js";
 
 const logger = pino({ level: process.env.LOG_LEVEL ?? "info" });
+// Baileys logs at info/debug with full protocol nodes (registration keys,
+// QR codes, JIDs, message keys, retry/error payloads). Keep that out of the
+// persistent journal; the QR is only written to the owner-only PNG file.
+const baileysLogger = pino({ level: "silent" });
 
 export class WhatsAppClient {
   private sock: WASocket | null = null;
@@ -56,15 +59,16 @@ export class WhatsAppClient {
     // The library's baked-in default WA Web version goes stale as WhatsApp
     // rolls out server-side changes, and pairing against a stale version is
     // a common cause of "Couldn't link device, try again later" even when
-    // the QR scan itself succeeds. Always fetch the current version instead
-    // of relying on the package default.
+    // the QR scan itself succeeds. This performs the only non-WhatsApp
+    // request: an unauthenticated GET of the Baileys version JSON from
+    // raw.githubusercontent.com (falls back to the bundled default on error).
     const { version, isLatest } = await fetchLatestBaileysVersion();
     logger.info({ version, isLatest }, "Using WA Web version");
 
     const sock = makeWASocket({
       auth: state,
       version,
-      logger: logger.child({ mod: "baileys" }),
+      logger: baileysLogger,
       // Don't advertise as online while the reader is connected. Baileys
       // still sends an "unavailable" presence update and automatic delivery/
       // history-sync receipts at the protocol level; app code never marks
@@ -87,8 +91,6 @@ export class WhatsAppClient {
 
       if (qr) {
         this.qrPending = true;
-        console.log("\nScan this QR code from WhatsApp > Linked Devices > Link a Device:\n");
-        qrcodeTerminal.generate(qr, { small: true });
         const qrPngPath = path.join(DATA_DIR, "latest-qr.png");
         QRCode.toFile(qrPngPath, qr, { width: 512 }).catch((err) => {
           logger.warn({ err }, "Failed to write QR PNG");
