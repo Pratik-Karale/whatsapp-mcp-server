@@ -1,0 +1,24 @@
+# Example user systemd unit for scripts/whatsapp-watch.mjs.
+# Copy to ~/.config/systemd/user/whatsapp-watch.service, replace the project,
+# topic, token-file, and node paths, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now whatsapp-watch.service
+[Unit]
+Description=WhatsApp project watcher (read-only events)
+After=whatsapp-mcp.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pat/your-project
+Environment=WHATSAPP_WATCH_SOCKET=/home/pat/whatsapp-mcp-server/data/daemon.sock
+Environment=WHATSAPP_WATCH_TOKEN_FILE=/home/pat/whatsapp-mcp-server/data/app-tokens/your-project.json
+Environment=WHATSAPP_WATCH_TOPICS=group:REPLACE_WITH_GROUP_ID:messages
+Environment=WHATSAPP_WATCH_OUTPUT=whatsapp-events.md
+# To run a project script per event instead of appending markdown, use:
+# Environment=WHATSAPP_WATCH_HANDLER=scripts/on-whatsapp-event.mjs
+ExecStart=/home/pat/.hermes/node/bin/node /home/pat/whatsapp-mcp-server/scripts/whatsapp-watch.mjs
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -10,6 +10,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -223,6 +224,98 @@ function addMessage(id, chatId, preview, opts = {}) {
     text: preview,
     kind: opts.kind ?? "text",
     content: opts.content ?? null,
+  });
+}
+
+function spawnNode(args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      ...options,
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => {
+      stdout += d.toString();
+    });
+    child.stderr.on("data", (d) => {
+      stderr += d.toString();
+    });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error("child process timed out"));
+    }, 15000);
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal, stdout, stderr });
+    });
+  });
+}
+
+function listMcpTools() {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(root, "dist", "mcp", "index.js")], {
+      cwd: root,
+      env: { ...process.env, WHATSAPP_MCP_DATA_DIR: tmpDir },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let buf = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error("MCP tools/list timed out"));
+    }, 8000);
+    const send = (o) => child.stdin.write(JSON.stringify(o) + "\n");
+    child.stderr.on("data", (d) => {
+      stderr += d.toString();
+    });
+    child.stdout.on("data", (d) => {
+      buf += d.toString();
+      let idx;
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        if (!line.trim()) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.id === 2) {
+          clearTimeout(timer);
+          child.kill();
+          resolve((msg.result?.tools ?? []).map((t) => t.name));
+          return;
+        }
+      }
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      if (code !== 0 && code !== null) {
+        clearTimeout(timer);
+        reject(new Error(`MCP shim exited ${code}: ${stderr}`));
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "smoke", version: "1" },
+      },
+    });
+    setTimeout(() => send({ jsonrpc: "2.0", method: "notifications/initialized" }), 100);
+    setTimeout(() => send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }), 250);
   });
 }
 
@@ -476,6 +569,78 @@ async function main() {
   assert.equal(revoked.ok, false);
   assert.equal(revoked.error, "unauthorized");
 
+  // --- MCP slim tool surface ------------------------------------------------
+  const mcpTools = await listMcpTools();
+  assert.deepEqual([...mcpTools].sort(), ["get_messages", "list_chats", "lists", "search_messages"]);
+
+  // --- project watcher (markdown output + handler mode) --------------------
+  const projectDir = path.join(tmpDir, "project");
+  fs.mkdirSync(projectDir, { recursive: true });
+  const watcherToken = crypto.randomBytes(32).toString("hex");
+  db.createAppToken({
+    label: "project-watcher",
+    scopes: ["messages:read"],
+    allowedTopics: [`group:${GROUP_ID}:messages`],
+    tokenHash: sha256(watcherToken),
+  });
+  const watchTokenFile = path.join(projectDir, "token.json");
+  fs.writeFileSync(watchTokenFile, JSON.stringify({ token: watcherToken }), { mode: 0o600 });
+  const watcherScript = path.join(root, "scripts", "whatsapp-watch.mjs");
+
+  const mdStateFile = path.join(projectDir, "watch-state.json");
+  const mdOutputFile = path.join(projectDir, "events.md");
+  const mdRun = await spawnNode(
+    [
+      watcherScript,
+      "--socket", SOCKET_PATH,
+      "--topics", `group:${GROUP_ID}:messages`,
+      "--token-file", watchTokenFile,
+      "--state-file", mdStateFile,
+      "--output", mdOutputFile,
+      "--from", "0",
+      "--once",
+    ],
+    { cwd: projectDir }
+  );
+  assert.equal(mdRun.code, 0, `watcher markdown run failed: ${mdRun.stderr}`);
+  const md = fs.readFileSync(mdOutputFile, "utf8");
+  assert.ok(md.includes("hello live"));
+  assert.ok(md.includes("missed one"));
+  assert.ok(md.includes("missed two"));
+  assert.ok(md.includes("live again"));
+  assert.ok(!mdRun.stdout.includes(GROUP_ID));
+  assert.ok(!mdRun.stdout.includes("hello live"));
+  assert.ok(!mdRun.stderr.includes("hello live"));
+  const mdState = JSON.parse(fs.readFileSync(mdStateFile, "utf8"));
+  assert.equal(mdState.cursor, db.latestSeq());
+
+  const handlerFile = path.join(projectDir, "handler.mjs");
+  fs.writeFileSync(
+    handlerFile,
+    'import fs from "node:fs";\nlet raw = "";\nprocess.stdin.setEncoding("utf8");\nfor await (const chunk of process.stdin) raw += chunk;\nconst event = JSON.parse(raw);\nfs.appendFileSync("handled.txt", String(event.data?.messageId ?? event.eventType ?? "unknown") + "\\n");\n'
+  );
+  const handlerStateFile = path.join(projectDir, "handler-state.json");
+  const handlerRun = await spawnNode(
+    [
+      watcherScript,
+      "--socket", SOCKET_PATH,
+      "--topics", `group:${GROUP_ID}:messages`,
+      "--token-file", watchTokenFile,
+      "--state-file", handlerStateFile,
+      "--handler", handlerFile,
+      "--from", "0",
+      "--once",
+    ],
+    { cwd: projectDir }
+  );
+  assert.equal(handlerRun.code, 0, `watcher handler run failed: ${handlerRun.stderr}`);
+  const handled = fs.readFileSync(path.join(projectDir, "handled.txt"), "utf8").trim().split("\n");
+  assert.ok(handled.includes("live-text-1"));
+  assert.ok(handled.includes("down-1"));
+  assert.ok(handled.includes("live-after-catchup"));
+  const handlerState = JSON.parse(fs.readFileSync(handlerStateFile, "utf8"));
+  assert.equal(handlerState.cursor, db.latestSeq());
+
   // --- state-log pruning flag (messages are never pruned here) -------------
   const prune = db.pruneStateLog(1);
   assert.ok(prune.floor > 0);
@@ -492,7 +657,7 @@ async function main() {
   assert.equal(finalPoll.result.stateHistoryTruncated, false);
   assert.ok(finalPoll.result.events.some((e) => e.data.messageId === "live-text-1"));
 
-  console.log("ok subscriptions/catch-up/polling/auth");
+  console.log("ok subscriptions/catch-up/polling/auth/mcp-surface/watcher");
   server.close();
   db.db.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });

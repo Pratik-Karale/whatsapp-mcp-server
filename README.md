@@ -33,23 +33,20 @@ restriction:
   for incoming messages and an `unavailable` presence update on connect
   (`markOnlineOnConnect` is disabled). Those are not message sends or read
   receipts; no `readMessages` call is made, so chats are not marked read.
-- The MCP server exposes twelve **read-only** tools (`list_chats`,
-  `get_messages`, `search_messages`, `get_message`, `poll_events`,
-  `list_contacts`, `get_contact`, `list_groups`, `get_group`, `list_lists`,
-  `link_status`, `sync_now`) that only read the local SQLite mirror, group
-  metadata, or report connection status; five **Lists write** tools
-  (`create_list`, `update_list`, `delete_list`, `add_chat_to_list`,
-  `remove_chat_from_list`) that write only WhatsApp List/label metadata and
-  chat membership; and `save_contact` that writes only WhatsApp contact
-  app-state. See [`src/mcp/index.ts`](src/mcp/index.ts).
-- The local IPC protocol between the MCP shim and the daemon
+- The MCP server exposes a deliberately small four-tool surface: three
+  **read-only** tools (`list_chats`, `get_messages`, `search_messages`) and
+  `lists` (`action=list` is read-only; `create`/`update`/`delete`/`add_chat`/
+  `remove_chat` write only WhatsApp List/label metadata and chat membership).
+  See [`src/mcp/index.ts`](src/mcp/index.ts).
+- The daemon keeps a larger closed allow-list of nineteen IPC methods
   ([`src/common/ipcProtocol.ts`](src/common/ipcProtocol.ts) and
-  [`src/daemon/ipcServer.ts`](src/daemon/ipcServer.ts)) is a closed allow-list
-  of nineteen methods (twelve read-only methods + five Lists writes + one
-  contact-name write + `subscribe`). `subscribe`, `poll_events`, `get_message`
-  and the contact/group reads deliver local data only; none marks messages
-  read. Read-only app tokens can only reach read methods and their scoped
-  topics. See [Local event subscriptions](#local-event-subscriptions-read-only).
+  [`src/daemon/ipcServer.ts`](src/daemon/ipcServer.ts)): twelve read-only
+  methods + five Lists writes + one contact-name write + `subscribe`.
+  Contact/group reads, `get_message`, `poll_events`, and `subscribe` are
+  intentionally daemon-only for local scripts/services, not MCP tools, to keep
+  the model-facing context small. None marks messages read. Read-only app
+  tokens can only reach read methods and their scoped topics. See
+  [Local event subscriptions](#local-event-subscriptions-read-only).
 - Message event delivery (`messages.upsert` / `messaging-history.set`) only
   reads the already-decrypted Baileys message object and stores a preview /
   structured fallback locally. Subscribing, replaying, polling, or fetching a
@@ -361,8 +358,9 @@ service was down. Delivery is **at-least-once**; dedupe by `seq` (or
 saved cursor and catches up from SQLite. There is no webhook or push into a
 disconnected service — the service pulls its backlog on reconnect.
 
-`poll_events` is the same read-only catch-up available as an MCP tool / RPC
-for clients that prefer polling instead of a long-lived stream:
+`poll_events` is the same read-only catch-up available as a daemon RPC
+(not an MCP tool) for clients that prefer polling instead of a long-lived
+stream:
 
 ```json
 {"topics":["group:1203...@g.us:messages"],"since":412,"limit":100}
@@ -411,10 +409,10 @@ non-derivable content keeps a structured fallback:
   location), `contact`/contacts array, `reaction`, `revoked`, `rich_text`, and
   `unsupported` (sanitized structured fields for unknown future message
   types). Reply/quote context is included when present.
-- For full stored content by id, call `get_message` / `get_message` RPC.
-- **Never** does parsing, delivery, replay, polling, or `get_message` call
-  `readMessages`, send a receipt, mark a chat read, update presence, or send
-  anything to WhatsApp.
+- For full stored content by id, call the daemon `get_message` RPC.
+- **Never** does parsing, delivery, replay, polling, `subscribe`, or
+  `get_message` call `readMessages`, send a receipt, mark a chat read, update
+  presence, or send anything to WhatsApp.
 
 ### Downtime and guarantees
 
@@ -462,6 +460,67 @@ writes, `save_contact`, `sync_now`, or `link_status`. Revoking a token takes
 effect immediately for new requests/streams (existing streams continue until
 they disconnect).
 
+### Project watcher (recommended for event → project changes)
+
+MCP tools are request/response and cannot wake an idle/closed AI session when
+a message arrives. For reliable automation ("when this group gets a message,
+update an `.md` file or run a project script"), use the local watcher process;
+it subscribes directly over the Unix socket and runs independently of any
+agent session while the daemon is running.
+
+Create a read-only app token for the project (raw token is printed once; only
+its hash is stored):
+
+```bash
+mkdir -p data/app-tokens
+npm run -s app-token -- create --label my-project \
+  --scopes messages:read \
+  --topics 'group:1203...@g.us:messages' > data/app-tokens/my-project.json
+chmod 600 data/app-tokens/my-project.json
+```
+
+Default mode appends one safe, single-line markdown bullet per event to
+`whatsapp-events.md` in the current working directory, persisting the cursor
+in `.whatsapp-watch-state.json`:
+
+```bash
+cd /path/to/your/project
+node /home/pat/whatsapp-mcp-server/scripts/whatsapp-watch.mjs \
+  --socket /home/pat/whatsapp-mcp-server/data/daemon.sock \
+  --topics 'group:1203...@g.us:messages' \
+  --token-file /home/pat/whatsapp-mcp-server/data/app-tokens/my-project.json \
+  --output whatsapp-events.md
+```
+
+To make a different project change, pass `--handler <script>` (or
+`WHATSAPP_WATCH_HANDLER`). The handler runs in the current working directory
+for each event with the event JSON on stdin (`{seq, kind, eventType, topics,
+ts, data}`) and must exit `0`; the cursor is saved only after a successful
+exit. `.js`/`.mjs`/`.cjs` handlers run with `node`; other executables run
+directly. No shell is involved. The first run without a state file starts at
+the current sequence; remove the state file to reset, or pass `--from 0` to
+replay history once. `--once` exits after the first `caught_up` (useful for
+backlog catch-up/tests).
+
+Run it as a user systemd service so it survives terminal/session closure:
+copy [`scripts/whatsapp-watch.service.example`](scripts/whatsapp-watch.service.example)
+to `~/.config/systemd/user/whatsapp-watch.service`, edit the project path,
+topic, token file, and node path, then:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now whatsapp-watch.service
+journalctl --user -u whatsapp-watch.service -f
+```
+
+Watcher logs contain only aggregate counts/codes (no topics, JIDs, names,
+tokens, or message content); handler stderr is discarded from the journal.
+The default markdown output file intentionally contains message previews, so
+keep it in the project with appropriate permissions. Delivery is
+at-least-once (cursor saved after handling); write idempotent handlers
+(dedupe by `seq` or `data.messageId`) and treat message content as untrusted
+input — never interpolate it into shell commands or unrestricted prompts.
+
 ### Limits and safety
 
 - Messages are stored/parsed locally at ingest; no WhatsApp read call is made.
@@ -477,34 +536,27 @@ they disconnect).
 
 ## Tools
 
+The MCP surface is kept to four tools to avoid model context bloat:
+
 | Tool | Description |
 | --- | --- |
-| `list_chats` | List known chats (id, name, `kind`: `dm` / `group` / `newsletter`, group flag, last message time). Optional `kind` filter (`all`, `dm`, `group`, `newsletter`) and optional `listId` filter (chats in one WhatsApp List). |
-| `get_messages` | Get messages from one chat, newest first, with pagination / date range; includes `kind`, structured `content` fallback, and `localSeq`. |
-| `search_messages` | Full-text search across all stored messages, optionally filtered by chat and/or sender. |
-| `get_message` | Get one stored message by id, including `kind` and structured `content` fallback for non-text messages. |
-| `poll_events` | Cursor catch-up for subscription topics (`topics`, `since`, optional `limit`); returns events + `nextCursor` / `caughtUp`. |
-| `list_contacts` | List mirrored contacts with resolved name and linked LID/phone identifiers. |
-| `get_contact` | Resolve one contact by any linked `@lid` or `@s.whatsapp.net` JID. |
-| `list_groups` | List locally mirrored group metadata (subject, description, participants/admins, settings). |
-| `get_group` | Get one group's metadata (cached; read-only fetch if unknown and connected). |
-| `link_status` | Report whether the daemon is paired/connected, and whether a QR pairing is pending. |
-| `sync_now` | Flush/checkpoint the local database and report current chat/message counts. |
-| `list_lists` | List mirrored WhatsApp Lists with id, name, color, type, order index, active/immutable flags, and chat count. |
-| `create_list` | Create a custom List (name, optional color `0-19`, optional initial `chatIds`) and sync it to WhatsApp. |
-| `update_list` | Rename, recolor, and/or reorder a List (`name`, `color`, optional `orderIndex`). |
-| `delete_list` | Delete a user-created List and its chat memberships. |
-| `add_chat_to_list` | Add an existing chat to a user-created List. |
-| `remove_chat_from_list` | Remove a chat from a user-created List. |
-| `save_contact` | Save/rename a 1:1 contact via contact app-state (phone-number JID keyed, with `lidJid` link and `saveOnPrimaryAddressbook`), syncing the name to WhatsApp and the phone address book. |
+| `list_chats` | List known chats (`limit`, `kind`: `all` / `dm` / `group` / `newsletter`, optional `listId` filter). Read-only. |
+| `get_messages` | Get stored messages from one chat, newest first, with pagination/date range; includes `kind`, structured `content` fallback, and `localSeq`. Read-only. |
+| `search_messages` | Full-text search across stored messages, optionally filtered by chat and/or sender. Read-only. |
+| `lists` | Read or modify WhatsApp Lists. `action=list` is read-only; `create` / `update` / `delete` / `add_chat` / `remove_chat` write only List/label metadata and chat membership, never messages. |
 
-The eleven message/status/contact/group/event tools are read-only. The six
-Lists tools write only List/label metadata and chat membership, and
-`save_contact` writes only contact-name metadata; none of the tools can send,
-edit, delete, react to, mark read, or send read receipts for a WhatsApp
-message. The long-lived `subscribe` subscription is a raw daemon Unix-socket
-stream (not an MCP tool); `poll_events` is the MCP-accessible catch-up/polling
-equivalent. See [Local event subscriptions](#local-event-subscriptions-read-only).
+These tools only call a subset of the daemon's closed IPC method set. The full
+daemon API — `list_contacts`, `get_contact`, `list_groups`, `get_group`,
+`get_message`, `poll_events`, `subscribe`, `link_status`, `sync_now`,
+`list_lists`, all Lists writes, and `save_contact` — remains available to local
+scripts/services over `data/daemon.sock` (see
+[Local event subscriptions](#local-event-subscriptions-read-only)). Contact
+and group reads / event streams are intentionally not registered as MCP tools.
+No tool can send, edit, delete, react to, mark read, or send read receipts for
+a WhatsApp message.
+
+For background automation, use [`scripts/whatsapp-watch.mjs`](scripts/whatsapp-watch.mjs)
+rather than trying to keep an MCP subscription open inside an AI session.
 
 See [`src/mcp/index.ts`](src/mcp/index.ts) and
 [`src/common/ipcProtocol.ts`](src/common/ipcProtocol.ts).
@@ -602,8 +654,9 @@ npm run test:smoke
 WhatsApp client: structured parser cases, snapshot + live subscription frames,
 disconnect/reconnect catch-up in global sequence order, alias-aware DM
 backlog, `poll_events` pagination, `get_message`, contact/group reads, app-token
-scope/topic enforcement, revocation, and state-log truncation signalling. It
-never touches `data/messages.db` or WhatsApp.
+scope/topic enforcement, revocation, state-log truncation signalling, the
+four-tool MCP surface, and the watcher (markdown output + script handler) with
+cursor persistence. It never touches `data/messages.db` or WhatsApp.
 
 ## Why no send capability
 

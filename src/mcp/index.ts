@@ -1,23 +1,18 @@
 /**
- * MCP server — the only surface an MCP client ever talks to.
+ * MCP server — slim AI-facing surface (4 tools).
  *
- * SAFETY INVARIANT: every message/status/contact/group/event read tool
- * (list_chats, get_messages, search_messages, get_message, poll_events,
- * list_contacts, get_contact, list_groups, get_group, link_status, sync_now)
- * is read-only; sync_now only checkpoints local storage, and event reads
- * never mark messages read or send receipts. The Lists tools (list_lists,
- * create_list, update_list, delete_list, add_chat_to_list,
- * remove_chat_from_list) manage WhatsApp List/label categorisation only —
- * list metadata and chat membership — and `save_contact` writes only a
- * contact name in contact app-state. None of them touch message content.
- * Each handler does nothing but call `callDaemon(...)`, which can only invoke
- * the closed method set in ../common/ipcProtocol.ts. No tool accepts
- * parameters that could send, edit, delete, react to, or mark read a
- * WhatsApp message — those capabilities do not exist anywhere in this
- * codebase. The long-lived `subscribe` stream is a raw daemon-socket
- * protocol, not an MCP tool. See README.md. This invariant holds the same way
- * regardless of transport (stdio or http, below) — the transport only decides
- * how bytes reach this process, not what either side is allowed to ask of it.
+ * SAFETY INVARIANT: list_chats, get_messages, and search_messages are
+ * read-only; they query the local SQLite mirror and never mark messages read
+ * or send receipts. `lists` with action="list" is read-only; create/update/
+ * delete/add_chat/remove_chat write only WhatsApp List/label metadata and chat
+ * membership. No MCP tool can send, edit, delete, react to, or mark read a
+ * message. The daemon retains a larger closed IPC API for local services
+ * (contacts/groups/message-by-id/poll_events/subscribe/save_contact), but
+ * those methods are intentionally not registered as MCP tools to keep the
+ * model-facing context small. `subscribe` is raw daemon-socket IPC; use
+ * scripts/whatsapp-watch.mjs for project automations. Each handler only calls
+ * callDaemon(...), whose method set is closed in ../common/ipcProtocol.ts.
+ * See README.md. Works the same over stdio or HTTP transport below.
  */
 import crypto from "node:crypto";
 import http from "node:http";
@@ -47,32 +42,16 @@ function registerTools(server: McpServer): void {
   server.registerTool(
     "list_chats",
     {
-      description:
-        "List known WhatsApp chats/conversations (id, name, kind: 'dm' | 'group' | 'newsletter', whether it's a group, last message time). Read-only.",
+      description: "List chats. Read-only.",
       inputSchema: {
-        limit: z
-          .number()
-          .int()
-          .min(1)
-          .max(500)
-          .optional()
-          .describe("Max number of chats to return (default 200)."),
-        kind: z
-          .enum(["all", "dm", "group", "newsletter"])
-          .optional()
-          .describe(
-            "Filter chats by kind: 'dm' for 1:1 chats, 'group' for group chats, 'newsletter' for channels, or 'all' (default)."
-          ),
-        listId: z
-          .string()
-          .optional()
-          .describe("Only return chats belonging to this WhatsApp List id (see list_lists)."),
+        limit: z.number().int().min(1).max(500).optional().describe("Default 200."),
+        kind: z.enum(["all", "dm", "group", "newsletter"]).optional(),
+        listId: z.string().optional().describe("List id from lists action=list."),
       },
     },
-    async ({ limit, kind, listId }) => {
+    async (args) => {
       try {
-        const chats = await callDaemon("list_chats", { limit, kind, listId });
-        return textResult(chats);
+        return textResult(await callDaemon("list_chats", args));
       } catch (err) {
         return errorResult(err);
       }
@@ -82,29 +61,19 @@ function registerTools(server: McpServer): void {
   server.registerTool(
     "get_messages",
     {
-      description:
-        "Get stored messages from a specific chat, newest first, with pagination and optional date range. Read-only.",
+      description: "Read stored messages from a chat, newest first. Read-only.",
       inputSchema: {
-        chatId: z.string().describe("The WhatsApp chat id (e.g. '123456789@s.whatsapp.net' or '...@g.us')."),
-        limit: z.number().int().min(1).max(500).optional().describe("Max messages to return (default 50)."),
-        before: z
-          .number()
-          .int()
-          .optional()
-          .describe("Only return messages with a unix timestamp strictly before this value (for pagination)."),
-        after: z
-          .number()
-          .int()
-          .optional()
-          .describe("Only return messages with a unix timestamp strictly after this value."),
-        sinceDate: z.string().optional().describe("ISO date/time lower bound, inclusive."),
-        untilDate: z.string().optional().describe("ISO date/time upper bound, inclusive."),
+        chatId: z.string(),
+        limit: z.number().int().min(1).max(500).optional().describe("Default 50."),
+        before: z.number().int().optional().describe("Unix seconds, exclusive."),
+        after: z.number().int().optional().describe("Unix seconds, exclusive."),
+        sinceDate: z.string().optional().describe("ISO date/time, inclusive."),
+        untilDate: z.string().optional().describe("ISO date/time, inclusive."),
       },
     },
     async (args) => {
       try {
-        const messages = await callDaemon("get_messages", args);
-        return textResult(messages);
+        return textResult(await callDaemon("get_messages", args));
       } catch (err) {
         return errorResult(err);
       }
@@ -114,22 +83,17 @@ function registerTools(server: McpServer): void {
   server.registerTool(
     "search_messages",
     {
-      description:
-        "Full-text search across all stored messages, optionally filtered by chat and/or sender. Read-only.",
+      description: "Full-text search stored messages. Read-only.",
       inputSchema: {
-        query: z.string().min(1).describe("Search text (full-text match over message content)."),
-        chatId: z.string().optional().describe("Restrict results to this chat id."),
-        sender: z
-          .string()
-          .optional()
-          .describe("Restrict results to this sender (jid exact match, or substring of sender display name)."),
-        limit: z.number().int().min(1).max(500).optional().describe("Max results to return (default 50)."),
+        query: z.string().min(1),
+        chatId: z.string().optional(),
+        sender: z.string().optional().describe("JID or display-name substring."),
+        limit: z.number().int().min(1).max(500).optional().describe("Default 50."),
       },
     },
     async (args) => {
       try {
-        const results = await callDaemon("search_messages", args);
-        return textResult(results);
+        return textResult(await callDaemon("search_messages", args));
       } catch (err) {
         return errorResult(err);
       }
@@ -137,328 +101,36 @@ function registerTools(server: McpServer): void {
   );
 
   server.registerTool(
-    "link_status",
+    "lists",
     {
       description:
-        "Report whether the daemon is currently paired/connected to WhatsApp, and whether a QR pairing is pending. Read-only.",
-      inputSchema: {},
-    },
-    async () => {
-      try {
-        const status = await callDaemon("link_status", {});
-        return textResult(status);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "sync_now",
-    {
-      description:
-        "Trigger an on-demand local flush/checkpoint of the message store and report current chat/message counts. Does not contact WhatsApp on demand (the daemon maintains a persistent connection already); this only flushes buffered local writes. Read-only with respect to WhatsApp.",
-      inputSchema: {},
-    },
-    async () => {
-      try {
-        const result = await callDaemon("sync_now", {});
-        return textResult(result);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "list_lists",
-    {
-      description:
-        "List WhatsApp chat Lists (custom lists and built-in list chips) mirrored from WhatsApp. Returns id, name, color (0-19), type (5 = custom list, 4 = predefined/business template, 0/null = legacy label, 1-3 etc. = built-in lists), orderIndex, isActive, isImmutable, predefinedId, and chatCount. Read-only.",
-      inputSchema: {},
-    },
-    async () => {
-      try {
-        const lists = await callDaemon("list_lists", {});
-        return textResult(lists);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "create_list",
-    {
-      description:
-        "Create a custom WhatsApp List (like Family, Work, Neighbors) and sync it to your phone. Optionally add initial chats by id and pick a color (0-19). Writes only WhatsApp List/label metadata; never sends or edits messages.",
+        "Read or modify WhatsApp Lists. action=list is read-only; create/update/delete/add_chat/remove_chat change only list metadata/membership, never messages.",
       inputSchema: {
-        name: z.string().min(1).describe("Name of the new list."),
-        color: z
-          .number()
-          .int()
-          .min(0)
-          .max(19)
-          .optional()
-          .describe("Color id from 0 to 19 (default 0)."),
-        chatIds: z
-          .array(z.string().min(1))
-          .optional()
-          .describe("Optional chat ids (from list_chats) to add to the new list immediately."),
+        action: z.enum(["list", "create", "update", "delete", "add_chat", "remove_chat"]),
+        listId: z.string().optional().describe("Required except list/create."),
+        name: z.string().optional().describe("List name for create/update."),
+        color: z.number().int().min(0).max(19).optional(),
+        orderIndex: z.number().int().min(0).max(100000).optional(),
+        chatIds: z.array(z.string().min(1)).optional().describe("Initial chat ids for create."),
+        chatId: z.string().optional().describe("Chat id for add_chat/remove_chat."),
       },
     },
-    async (args) => {
+    async ({ action, listId, name, color, orderIndex, chatIds, chatId }) => {
       try {
-        const list = await callDaemon("create_list", args);
-        return textResult(list);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "update_list",
-    {
-      description:
-        "Rename, recolor, and/or reorder an existing WhatsApp List. Writes only List/label metadata; never sends or edits messages.",
-      inputSchema: {
-        listId: z.string().min(1).describe("List id (from list_lists or create_list)."),
-        name: z.string().min(1).optional().describe("New list name."),
-        color: z
-          .number()
-          .int()
-          .min(0)
-          .max(19)
-          .optional()
-          .describe("New color id from 0 to 19."),
-        orderIndex: z
-          .number()
-          .int()
-          .min(0)
-          .max(100000)
-          .optional()
-          .describe("New sort position (ascending orderIndex; lower appears first)."),
-      },
-    },
-    async (args) => {
-      try {
-        const list = await callDaemon("update_list", args);
-        return textResult(list);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "delete_list",
-    {
-      description:
-        "Delete a custom WhatsApp List (and its chat memberships) from your account. Built-in/immutable lists cannot be deleted. Writes only List/label metadata; never deletes messages.",
-      inputSchema: {
-        listId: z.string().min(1).describe("List id to delete."),
-      },
-    },
-    async ({ listId }) => {
-      try {
-        const result = await callDaemon("delete_list", { listId });
-        return textResult(result);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "add_chat_to_list",
-    {
-      description:
-        "Add an existing chat (1:1 chat or group) to a custom WhatsApp List. Get chat ids from list_chats and list ids from list_lists. Writes only List/label membership; never sends or edits messages.",
-      inputSchema: {
-        listId: z.string().min(1).describe("Target List id."),
-        chatId: z.string().min(1).describe("Chat id to add (e.g. '...@lid', '...@s.whatsapp.net' or '...@g.us')."),
-      },
-    },
-    async (args) => {
-      try {
-        const list = await callDaemon("add_chat_to_list", args);
-        return textResult(list);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "remove_chat_from_list",
-    {
-      description:
-        "Remove a chat from a custom WhatsApp List. Writes only List/label membership; never sends, edits, or deletes messages.",
-      inputSchema: {
-        listId: z.string().min(1).describe("List id."),
-        chatId: z.string().min(1).describe("Chat id to remove."),
-      },
-    },
-    async (args) => {
-      try {
-        const list = await callDaemon("remove_chat_from_list", args);
-        return textResult(list);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "save_contact",
-    {
-      description:
-        "Save or rename a 1:1 WhatsApp contact and sync the name via WhatsApp contact app-state (including the primary phone address book). Provide a phone-number JID, or pass phoneJid when starting from an @lid chat. Writes only contact name metadata; never sends or edits messages.",
-      inputSchema: {
-        chatId: z
-          .string()
-          .min(1)
-          .describe("1:1 contact id from list_chats (...@lid or ...@s.whatsapp.net)."),
-        name: z.string().min(1).max(256).describe("Display name to save for the contact."),
-        phoneJid: z
-          .string()
-          .optional()
-          .describe(
-            "Phone-number JID (...@s.whatsapp.net) for a LID chat whose phone number is not yet linked locally. WhatsApp contact writes must be keyed by phone number."
-          ),
-      },
-    },
-    async (args) => {
-      try {
-        const saved = await callDaemon("save_contact", args);
-        return textResult(saved);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "list_contacts",
-    {
-      description:
-        "List mirrored WhatsApp contacts with resolved display name and linked phone/LID identifiers (jid, name, phoneJid, lidJid, jids). Read-only.",
-      inputSchema: {},
-    },
-    async () => {
-      try {
-        const contacts = await callDaemon("list_contacts", {});
-        return textResult(contacts);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "get_contact",
-    {
-      description:
-        "Resolve one contact by any of its identifiers (...@lid or ...@s.whatsapp.net), returning name and linked identifiers. Read-only.",
-      inputSchema: {
-        jid: z.string().min(1).describe("A LID or phone-number JID of the contact."),
-      },
-    },
-    async ({ jid }) => {
-      try {
-        const contact = await callDaemon("get_contact", { jid });
-        return textResult(contact);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "list_groups",
-    {
-      description:
-        "List locally mirrored WhatsApp group metadata (subject, description, owner, participants with admin flags, settings). Read-only and served from the local mirror; use get_group to fetch an unknown group from WhatsApp.",
-      inputSchema: {},
-    },
-    async () => {
-      try {
-        const groups = await callDaemon("list_groups", {});
-        return textResult(groups);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "get_group",
-    {
-      description:
-        "Get metadata for one WhatsApp group (subject, participants, admins, settings). Returns the cached mirror if present, otherwise fetches read-only group metadata from WhatsApp when connected. Read-only.",
-      inputSchema: {
-        groupId: z.string().min(1).describe("Group JID (...@g.us)."),
-      },
-    },
-    async ({ groupId }) => {
-      try {
-        const group = await callDaemon("get_group", { groupId });
-        return textResult(group);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "get_message",
-    {
-      description:
-        "Get one stored message by id, including kind and the structured content fallback for non-plain-text messages (media metadata/caption, poll, location, contact, reaction, etc.). Read-only; never downloads media or marks messages read.",
-      inputSchema: {
-        messageId: z.string().min(1).describe("WhatsApp message id."),
-      },
-    },
-    async ({ messageId }) => {
-      try {
-        const message = await callDaemon("get_message", { messageId });
-        return textResult(message);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "poll_events",
-    {
-      description:
-        "Cursor-based read-only catch-up for local services: return events for subscribed topics after `since` (exclusive) in global sequence order. Use the returned nextCursor on the next call. For push-style live delivery use the daemon Unix-socket `subscribe` protocol. Topic examples: 'lists', 'list:12', 'contacts', 'contact:<jid>', 'groups', 'group:<gid>', 'group:<gid>:messages', 'contact:<jid>:messages'. Read-only; never marks messages read.",
-      inputSchema: {
-        topics: z
-          .array(z.string().min(1))
-          .min(1)
-          .max(200)
-          .describe("Topics to poll (same syntax as the subscribe protocol)."),
-        since: z
-          .number()
-          .int()
-          .min(0)
-          .describe("Return events with seq strictly greater than this cursor (0 = from start)."),
-        limit: z
-          .number()
-          .int()
-          .min(1)
-          .max(500)
-          .optional()
-          .describe("Max events to return (default 100)."),
-      },
-    },
-    async (args) => {
-      try {
-        const result = await callDaemon("poll_events", args);
-        return textResult(result);
+        switch (action) {
+          case "list":
+            return textResult(await callDaemon("list_lists", {}));
+          case "create":
+            return textResult(await callDaemon("create_list", { name, color, chatIds }));
+          case "update":
+            return textResult(await callDaemon("update_list", { listId, name, color, orderIndex }));
+          case "delete":
+            return textResult(await callDaemon("delete_list", { listId }));
+          case "add_chat":
+            return textResult(await callDaemon("add_chat_to_list", { listId, chatId }));
+          case "remove_chat":
+            return textResult(await callDaemon("remove_chat_from_list", { listId, chatId }));
+        }
       } catch (err) {
         return errorResult(err);
       }
