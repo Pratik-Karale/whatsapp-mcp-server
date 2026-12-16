@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { DATA_DIR, DB_PATH } from "../common/paths.js";
-import type { ChatKind, ChatSummary, StoredMessage } from "../common/ipcProtocol.js";
+import type { ChatKind, ChatListSummary, ChatSummary, StoredMessage } from "../common/ipcProtocol.js";
 
 // Sensitive data (WhatsApp credentials and plaintext message history) lives
 // under data/. Create it owner-only and inherit 0600 for all files written by
@@ -47,8 +47,29 @@ db.exec(`
     PRIMARY KEY (jid, alias)
   );
 
+  -- WhatsApp Lists (also called labels) mirrored from label app-state:
+  -- label_edit rows (lists) and label_jid rows (chat membership).
+  CREATE TABLE IF NOT EXISTS lists (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    color INTEGER,
+    type INTEGER,
+    order_index INTEGER,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    is_immutable INTEGER NOT NULL DEFAULT 0,
+    predefined_id TEXT,
+    updated_at INTEGER
+  );
+
+  CREATE TABLE IF NOT EXISTS list_chats (
+    list_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    PRIMARY KEY (list_id, chat_id)
+  );
+
   CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages (chat_id, timestamp);
   CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages (timestamp);
+  CREATE INDEX IF NOT EXISTS idx_list_chats_chat ON list_chats (chat_id);
 
   CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5 (
     text,
@@ -248,9 +269,227 @@ function normalizeChatKind(kind: unknown): ChatKind | "all" {
   return kind === "dm" || kind === "group" || kind === "newsletter" ? kind : "all";
 }
 
-export function listChats(limit = 200, kind: unknown = "all"): ChatSummary[] {
+// --- Lists (mirror of WhatsApp label app-state; daemon-internal ingest) ---
+
+export interface LabelEditInput {
+  id: string;
+  name?: string | null;
+  color?: number | null;
+  type?: number | null;
+  orderIndex?: number | null;
+  isActive?: boolean | null;
+  isImmutable?: boolean | null;
+  predefinedId?: string | number | null;
+  deleted?: boolean | null;
+}
+
+interface ListRow {
+  id: string;
+  name: string;
+  color: number | null;
+  type: number | null;
+  order_index: number | null;
+  is_active: number;
+  is_immutable: number;
+  predefined_id: string | null;
+  chatCount: number;
+}
+
+const LIST_SELECT = `
+  SELECT l.id AS id, l.name AS name, l.color AS color, l.type AS type,
+         l.order_index AS order_index, l.is_active AS is_active,
+         l.is_immutable AS is_immutable, l.predefined_id AS predefined_id,
+         (SELECT COUNT(*) FROM list_chats lc WHERE lc.list_id = l.id) AS chatCount
+  FROM lists l
+`;
+const LIST_ORDER = `ORDER BY CASE WHEN l.order_index IS NULL THEN 1 ELSE 0 END,
+  l.order_index ASC, CAST(l.id AS INTEGER) ASC, l.id ASC`;
+
+const getListRowStmt = db.prepare(`${LIST_SELECT} WHERE l.id = ?`);
+const allListsStmt = db.prepare(`${LIST_SELECT} ${LIST_ORDER}`);
+const upsertListStmt = db.prepare(`
+  INSERT INTO lists (id, name, color, type, order_index, is_active, is_immutable, predefined_id, updated_at)
+  VALUES (@id, @name, @color, @type, @orderIndex, @isActive, @isImmutable, @predefinedId, @updatedAt)
+  ON CONFLICT(id) DO UPDATE SET
+    name = excluded.name,
+    color = excluded.color,
+    type = excluded.type,
+    order_index = excluded.order_index,
+    is_active = excluded.is_active,
+    is_immutable = excluded.is_immutable,
+    predefined_id = excluded.predefined_id,
+    updated_at = excluded.updated_at
+`);
+const insertListChatStmt = db.prepare(
+  `INSERT OR IGNORE INTO list_chats (list_id, chat_id) VALUES (?, ?)`
+);
+// Removal also clears an alias spelling of the same 1:1 chat so a PN/LID
+// mismatch between phone-synced associations and local chat ids cannot leave
+// a ghost membership behind.
+const deleteListChatAliasStmt = db.prepare(
+  `DELETE FROM list_chats
+   WHERE list_id = @listId
+     AND (chat_id = @chatId
+       OR chat_id IN (SELECT alias FROM contact_aliases WHERE jid = @chatId)
+       OR chat_id IN (SELECT jid FROM contact_aliases WHERE alias = @chatId))`
+);
+const lidAliasStmt = db.prepare(
+  `SELECT alias FROM contact_aliases WHERE jid = ? AND alias LIKE '%@lid' LIMIT 1`
+);
+const deleteListStmt = db.prepare(`DELETE FROM lists WHERE id = ?`);
+const deleteListChatsStmt = db.prepare(`DELETE FROM list_chats WHERE list_id = ?`);
+const chatExistsStmt = db.prepare(`SELECT 1 AS ok FROM chats WHERE id = ?`);
+const listExistsStmt = db.prepare(`SELECT 1 AS ok FROM lists WHERE id = ?`);
+const maxOrderStmt = db.prepare(`SELECT MAX(order_index) AS maxOrder FROM lists`);
+const allListIdsStmt = db.prepare(`SELECT id FROM lists`);
+
+function rowToList(r: ListRow): ChatListSummary {
+  return {
+    id: r.id,
+    name: r.name,
+    color: r.color,
+    type: r.type,
+    orderIndex: r.order_index,
+    isActive: !!r.is_active,
+    isImmutable: !!r.is_immutable,
+    predefinedId: r.predefined_id,
+    chatCount: r.chatCount,
+  };
+}
+
+const applyLabelEditTx = db.transaction((label: LabelEditInput): void => {
+  if (!label?.id) return;
+  if (label.deleted) {
+    deleteListChatsStmt.run(label.id);
+    deleteListStmt.run(label.id);
+    return;
+  }
+  const existing = getListRowStmt.get(label.id) as ListRow | undefined;
+  const incomingName =
+    typeof label.name === "string" && label.name.trim() ? label.name.trim() : null;
+  // An update may omit fields (older payloads); keep the cached values then.
+  const name = incomingName ?? existing?.name ?? null;
+  if (!name) return;
+  const color = label.color ?? existing?.color ?? null;
+  const type = label.type ?? existing?.type ?? null;
+  const orderIndex = label.orderIndex ?? existing?.order_index ?? null;
+  const isActive = label.isActive ?? (existing ? !!existing.is_active : true);
+  const isImmutable = label.isImmutable ?? (existing ? !!existing.is_immutable : false);
+  const incomingPredefined =
+    label.predefinedId != null && String(label.predefinedId) !== ""
+      ? String(label.predefinedId)
+      : null;
+  const predefinedId = incomingPredefined ?? existing?.predefined_id ?? null;
+
+  upsertListStmt.run({
+    id: label.id,
+    name,
+    color,
+    type,
+    orderIndex,
+    isActive: isActive ? 1 : 0,
+    isImmutable: isImmutable ? 1 : 0,
+    predefinedId,
+    updatedAt: Date.now(),
+  });
+});
+
+/** Apply a `labels.edit` app-state mutation to the local Lists mirror. */
+export function applyLabelEdit(label: LabelEditInput): void {
+  applyLabelEditTx(label);
+}
+
+/** Apply a `labels.association` app-state mutation for a chat membership. */
+export function applyLabelAssociation(
+  action: "add" | "remove",
+  listId: string,
+  chatId: string
+): void {
+  if (!listId || !chatId) return;
+  if (action === "add") insertListChatStmt.run(listId, chatId);
+  else deleteListChatAliasStmt.run({ listId, chatId });
+}
+
+export function listLists(): ChatListSummary[] {
+  return (allListsStmt.all() as ListRow[]).map(rowToList);
+}
+
+/** Safe aggregate counters for list-sync diagnostics (no names/JIDs). */
+export function listStats(): { listsKnown: number; listChatLinks: number } {
+  const listsKnown = (db.prepare(`SELECT COUNT(*) AS n FROM lists`).get() as { n: number }).n;
+  const listChatLinks = (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM list_chats lc JOIN lists l ON l.id = lc.list_id`
+      )
+      .get() as { n: number }
+  ).n;
+  return { listsKnown, listChatLinks };
+}
+
+export function getListById(id: string): ChatListSummary | null {
+  const row = getListRowStmt.get(id) as ListRow | undefined;
+  return row ? rowToList(row) : null;
+}
+
+export function listExists(id: string): boolean {
+  return !!listExistsStmt.get(id);
+}
+
+export function chatExists(id: string): boolean {
+  return !!chatExistsStmt.get(id);
+}
+
+/**
+ * WhatsApp's Lists app-state addresses 1:1 chats by LID when a LID/PN alias
+ * is known. Groups/newsletters and unlinked PN chats are left unchanged.
+ */
+export function resolveListChatId(chatId: string): string {
+  if (!chatId.endsWith("@s.whatsapp.net")) return chatId;
+  const row = lidAliasStmt.get(chatId) as { alias: string } | undefined;
+  return row?.alias ?? chatId;
+}
+
+export function nextListId(): string {
+  const rows = allListIdsStmt.all() as Array<{ id: string }>;
+  let max = 0;
+  for (const r of rows) {
+    if (/^\d+$/.test(r.id)) max = Math.max(max, parseInt(r.id, 10));
+  }
+  return String(max + 1);
+}
+
+export function nextListOrderIndex(): number {
+  const row = maxOrderStmt.get() as { maxOrder: number | null };
+  return row.maxOrder == null ? 0 : row.maxOrder + 1;
+}
+
+/** Whether `chatId` is on `listId`, matching either JID side of an alias. */
+export function isChatInList(listId: string, chatId: string): boolean {
+  const row = db
+    .prepare(
+      `SELECT 1 AS ok FROM list_chats lc
+       WHERE lc.list_id = ?
+         AND (lc.chat_id = ? OR EXISTS (
+           SELECT 1 FROM contact_aliases ca WHERE ca.jid = lc.chat_id AND ca.alias = ?
+         ))
+       LIMIT 1`
+    )
+    .get(listId, chatId, chatId);
+  return !!row;
+}
+
+export function listChats(
+  limit = 200,
+  kind: unknown = "all",
+  listId: string | null = null
+): ChatSummary[] {
   const limitN = Math.min(Math.max(limit, 1), 500);
   const requestedKind = normalizeChatKind(kind);
+  const requestedList = typeof listId === "string" && listId ? listId : null;
+  if (requestedList) {
+    if (!listExists(requestedList)) throw new Error(`Unknown listId: ${requestedList}`);
+  }
   const rows = db
     .prepare(
       `SELECT c.id AS id, COALESCE(ct.name, c.name) AS name, c.is_group AS isGroup,
@@ -258,10 +497,18 @@ export function listChats(limit = 200, kind: unknown = "all"): ChatSummary[] {
        FROM chats c
        LEFT JOIN contacts ct ON ct.jid = c.id
        WHERE (@kind = 'all' OR ${CHAT_KIND_SQL} = @kind)
+         AND (@listId IS NULL OR EXISTS (
+           SELECT 1 FROM list_chats lc
+           WHERE lc.list_id = @listId
+             AND (lc.chat_id = c.id OR EXISTS (
+               SELECT 1 FROM contact_aliases ca
+               WHERE ca.jid = lc.chat_id AND ca.alias = c.id
+             ))
+         ))
        ORDER BY COALESCE(c.last_message_ts, 0) DESC
        LIMIT @limit`
     )
-    .all({ limit: limitN, kind: requestedKind }) as Array<{
+    .all({ limit: limitN, kind: requestedKind, listId: requestedList }) as Array<{
     id: string;
     name: string | null;
     kind: ChatKind;

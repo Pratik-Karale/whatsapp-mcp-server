@@ -42,8 +42,8 @@ export const IPC_TCP_PORT = Number(process.env.WHATSAPP_MCP_DAEMON_PORT ?? 8787)
  * being spawned locally. Every request on this port MUST present a valid
  * `Authorization: Bearer <WHATSAPP_MCP_HTTP_TOKEN>` header — unlike a
  * locally-spawned stdio process, a network port has no other access
- * control, and the five tools behind it can read the owner's entire
- * WhatsApp message history (still read-only, but still private data).
+ * control, and the tools behind it can read the owner's entire WhatsApp
+ * message history (still read-only, but still private data).
  */
 export const MCP_TRANSPORT: "stdio" | "http" =
   process.env.WHATSAPP_MCP_TRANSPORT === "http" ? "http" : "stdio";

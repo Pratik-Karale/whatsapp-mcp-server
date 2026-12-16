@@ -2,11 +2,14 @@
  * WhatsApp connection via Baileys.
  *
  * SAFETY INVARIANT: application code never sends messages or mutates message
- * content. It only calls `makeWASocket`, subscribes to events, reads
- * `sock.user`, fetches the latest WA Web version, and requests an app-state
- * resync (`resyncAppState`). Do not add `sock.sendMessage`, read receipts
- * (`sock.readMessages`), reactions, edits, deletes, or any other outbound
- * message API here or anywhere else in this codebase.
+ * content. It calls `makeWASocket`, subscribes to events, reads `sock.user`,
+ * fetches the latest WA Web version, requests app-state resyncs
+ * (`resyncAppState`), and writes chat Lists / labels through the app-state
+ * patch API (`appPatch`, `addChatLabel`, `removeChatLabel`). List membership
+ * writes are categorisation metadata only; no code path sends, edits, deletes,
+ * reacts to, or marks messages read. Do not add `sock.sendMessage`, read
+ * receipts (`sock.readMessages`), reactions, message edits/deletes, or any
+ * other outbound message API here or anywhere else in this codebase.
  *
  * Baileys itself still sends protocol-level acks/delivery receipts for
  * incoming messages and a presence update on connect. Those are not message
@@ -19,10 +22,12 @@ import {
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
   DisconnectReason,
+  proto,
   type WASocket,
   type WAMessage,
   type Chat,
   type Contact,
+  type WAPatchCreate,
   normalizeMessageContent,
 } from "baileys";
 import { Boom } from "@hapi/boom";
@@ -31,12 +36,25 @@ import pino from "pino";
 import { AUTH_DIR, DATA_DIR } from "../common/paths.js";
 import {
   applyContact,
+  applyLabelAssociation,
+  applyLabelEdit,
+  chatExists,
   contactStats,
+  getListById,
   insertMessage,
+  isChatInList,
   listContactNames,
+  listStats,
+  nextListId,
+  nextListOrderIndex,
+  resolveListChatId,
   upsertChat,
 } from "./db.js";
-import type { LinkStatus } from "../common/ipcProtocol.js";
+import {
+  LIST_TYPE_CUSTOM,
+  type ChatListSummary,
+  type LinkStatus,
+} from "../common/ipcProtocol.js";
 
 // Baileys' history-sync Conversation carries newer display-name and
 // LID/phone-number alias fields that its 6.7.x Contact mapping drops from
@@ -62,6 +80,9 @@ export class WhatsAppClient {
   private selfJid: string | null = null;
   private contactNames = new Map<string, string>();
   private starting = false;
+  private refreshTimer: NodeJS.Timeout | null = null;
+  private firstRefreshTimer: NodeJS.Timeout | null = null;
+  private refreshInFlight: Promise<void> | null = null;
 
   async start(): Promise<void> {
     if (this.starting) return;
@@ -74,6 +95,77 @@ export class WhatsAppClient {
   private loadKnownContacts(): void {
     for (const { jid, name } of listContactNames()) {
       this.contactNames.set(jid, name);
+    }
+  }
+
+  private clearRefreshTimers(): void {
+    if (this.firstRefreshTimer) {
+      clearTimeout(this.firstRefreshTimer);
+      this.firstRefreshTimer = null;
+    }
+    if (this.refreshTimer) {
+      clearInterval(this.refreshTimer);
+      this.refreshTimer = null;
+    }
+  }
+
+  private startRefreshLoop(sock: WASocket): void {
+    this.clearRefreshTimers();
+    // Let Baileys finish its own initial history/offline sync first, then do
+    // a full pull of contacts + Lists app-state.
+    this.firstRefreshTimer = setTimeout(() => {
+      this.firstRefreshTimer = null;
+      void this.refreshAppState(sock, ["critical_unblock_low", "regular"], true, "connect");
+    }, 2000);
+    this.firstRefreshTimer.unref?.();
+
+    // Live `server_sync` notifications are handled by Baileys itself, but a
+    // periodic resync catches missed notifications (e.g. while offline) and
+    // newly added phone contacts without requiring a daemon restart.
+    this.refreshTimer = setInterval(() => {
+      void this.refreshAppState(sock, ["critical_unblock_low", "regular"], false, "periodic");
+    }, refreshIntervalMs());
+    this.refreshTimer.unref?.();
+  }
+
+  private async refreshAppState(
+    sock: WASocket,
+    collections: Array<"critical_unblock_low" | "regular">,
+    isInitialSync: boolean,
+    reason: "connect" | "periodic"
+  ): Promise<void> {
+    if (this.refreshInFlight) return this.refreshInFlight;
+    const run = (async () => {
+      try {
+        for (const collection of collections) {
+          await sock.resyncAppState([collection], isInitialSync);
+        }
+      } catch (err) {
+        logger.warn({ err }, "App-state refresh failed");
+      } finally {
+        // resyncAppState is a createBufferedFunction wrapper: contacts.upsert/
+        // update events emitted during the pull stay buffered until flushed.
+        // (labels.edit / labels.association are not bufferable and emit eagerly.)
+        try {
+          (sock.ev as unknown as { flush?: () => boolean }).flush?.();
+        } catch (err) {
+          logger.debug({ err }, "Event buffer flush after app-state refresh failed");
+        }
+      }
+      if (reason === "connect") {
+        logger.info(
+          { ...contactStats(), ...listStats() },
+          "Refreshed contacts and lists app-state"
+        );
+      } else {
+        logger.debug({ ...contactStats(), ...listStats() }, "Periodic app-state refresh complete");
+      }
+    })();
+    this.refreshInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.refreshInFlight === run) this.refreshInFlight = null;
     }
   }
 
@@ -128,12 +220,11 @@ export class WhatsAppClient {
         logger.info("WhatsApp connection open");
         // The address-book collection is normally pulled by Baileys' init
         // queries, but those time out on this account, leaving @lid DMs
-        // unnamed. Ask for it explicitly; it only reads app state.
-        sock
-          .resyncAppState(["critical_unblock_low"], true)
-          .then(() => logger.info(contactStats(), "Resynced contacts app-state"))
-          .catch((err) => logger.warn({ err }, "Contacts app-state resync failed"));
+        // unnamed; Lists (labels) are not pulled by init queries at all.
+        // Pull both explicitly, then keep them refreshed periodically.
+        this.startRefreshLoop(sock);
       } else if (connection === "close") {
+        this.clearRefreshTimers();
         this.state = "close";
         const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
         const loggedOut = statusCode === DisconnectReason.loggedOut;
@@ -181,6 +272,43 @@ export class WhatsAppClient {
 
     sock.ev.on("contacts.update", (contacts) => {
       for (const c of contacts) this.rememberContact(c as ContactWithAliases);
+    });
+
+    // WhatsApp Lists are label app-state records: `label_edit` (list
+    // metadata) and `label_jid` (chat membership). Mirror both locally so MCP
+    // reads never need a live round-trip. Message labels (`label_message`)
+    // are not part of chat Lists and are ignored.
+    sock.ev.on("labels.edit", (label) => {
+      const l = label as unknown as {
+        id?: string;
+        name?: string;
+        color?: number;
+        deleted?: boolean;
+        predefinedId?: string;
+        type?: number;
+        orderIndex?: number;
+        isActive?: boolean;
+        isImmutable?: boolean;
+      };
+      if (!l?.id) return;
+      applyLabelEdit({
+        id: l.id,
+        name: l.name ?? null,
+        color: typeof l.color === "number" ? l.color : null,
+        type: typeof l.type === "number" ? l.type : null,
+        orderIndex: typeof l.orderIndex === "number" ? l.orderIndex : null,
+        isActive: typeof l.isActive === "boolean" ? l.isActive : null,
+        isImmutable: typeof l.isImmutable === "boolean" ? l.isImmutable : null,
+        predefinedId: l.predefinedId ?? null,
+        deleted: !!l.deleted,
+      });
+    });
+
+    sock.ev.on("labels.association", ({ type, association }) => {
+      if (!association || String(association.type) !== "label_jid") return;
+      if (type === "add" || type === "remove") {
+        applyLabelAssociation(type, association.labelId, association.chatId);
+      }
     });
 
     // WhatsApp reports the LID <-> phone-number pairing for a chat when it
@@ -305,6 +433,137 @@ export class WhatsAppClient {
     });
   }
 
+  private requireOpenSocket(): WASocket {
+    if (!this.sock || this.state !== "open") {
+      throw new Error("WhatsApp is not connected; list changes require a live connection");
+    }
+    return this.sock;
+  }
+
+  private requireEditableList(listId: unknown): ChatListSummary {
+    if (typeof listId !== "string" || !listId) throw new Error("listId (string) is required");
+    const existing = getListById(listId);
+    if (!existing) throw new Error(`Unknown listId: ${listId}`);
+    if (existing.isImmutable) {
+      throw new Error(`List ${listId} is immutable and cannot be changed`);
+    }
+    return existing;
+  }
+
+  async createList(input: {
+    name: string;
+    color?: number;
+    chatIds?: string[];
+  }): Promise<ChatListSummary> {
+    const name = normalizeListName(input.name);
+    const color = normalizeListColor(input.color ?? 0);
+    const rawChatIds = Array.isArray(input.chatIds) ? input.chatIds : [];
+    const resolvedChatIds = [
+      ...new Set(
+        rawChatIds.map((chatId) => {
+          if (typeof chatId !== "string" || !chatId) {
+            throw new Error("chatIds must contain non-empty chat id strings");
+          }
+          if (!chatExists(chatId)) throw new Error(`Unknown chatId: ${chatId}`);
+          return resolveListChatId(chatId);
+        })
+      ),
+    ];
+    const sock = this.requireOpenSocket();
+    const id = nextListId();
+    const orderIndex = nextListOrderIndex();
+    const edit = {
+      id,
+      name,
+      color,
+      type: LIST_TYPE_CUSTOM,
+      orderIndex,
+      isActive: true,
+      isImmutable: false,
+    };
+    await sock.appPatch(buildLabelEditPatch(edit));
+    // Idempotent cache write; normally already applied via labels.edit.
+    applyLabelEdit(edit);
+    for (const chatId of resolvedChatIds) {
+      await sock.addChatLabel(chatId, id);
+      applyLabelAssociation("add", id, chatId);
+    }
+    return getListById(id)!;
+  }
+
+  async updateList(
+    listId: string,
+    input: { name?: string; color?: number }
+  ): Promise<ChatListSummary> {
+    const existing = this.requireEditableList(listId);
+    const hasName = input.name !== undefined;
+    const hasColor = input.color !== undefined;
+    if (!hasName && !hasColor) throw new Error("Provide at least one of name or color");
+    const name = hasName ? normalizeListName(input.name) : existing.name;
+    const color = hasColor ? normalizeListColor(input.color) : existing.color ?? 0;
+    const sock = this.requireOpenSocket();
+    const edit = {
+      id: existing.id,
+      name,
+      color,
+      predefinedId: existing.predefinedId,
+      type: existing.type ?? LIST_TYPE_CUSTOM,
+      orderIndex: existing.orderIndex,
+      isActive: existing.isActive,
+      isImmutable: existing.isImmutable,
+    };
+    await sock.appPatch(buildLabelEditPatch(edit));
+    applyLabelEdit(edit);
+    return getListById(existing.id)!;
+  }
+
+  async deleteList(listId: string): Promise<{ id: string; deleted: true }> {
+    const existing = this.requireEditableList(listId);
+    if (!isUserLabelType(existing.type)) {
+      throw new Error(`Built-in list ${listId} cannot be deleted`);
+    }
+    const sock = this.requireOpenSocket();
+    await sock.appPatch(
+      buildLabelEditPatch({
+        id: existing.id,
+        name: existing.name,
+        color: existing.color ?? 0,
+        deleted: true,
+      })
+    );
+    applyLabelEdit({ id: existing.id, deleted: true });
+    return { id: existing.id, deleted: true };
+  }
+
+  async addChatToList(listId: string, chatId: string): Promise<ChatListSummary> {
+    const existing = this.requireEditableList(listId);
+    if (!isUserLabelType(existing.type)) {
+      throw new Error(`Chats cannot be added to built-in list ${listId}`);
+    }
+    if (typeof chatId !== "string" || !chatId) throw new Error("chatId (string) is required");
+    if (!chatExists(chatId)) throw new Error(`Unknown chatId: ${chatId}`);
+    const resolved = resolveListChatId(chatId);
+    if (isChatInList(existing.id, resolved)) return existing;
+    const sock = this.requireOpenSocket();
+    await sock.addChatLabel(resolved, existing.id);
+    applyLabelAssociation("add", existing.id, resolved);
+    return getListById(existing.id)!;
+  }
+
+  async removeChatFromList(listId: string, chatId: string): Promise<ChatListSummary> {
+    const existing = this.requireEditableList(listId);
+    if (!isUserLabelType(existing.type)) {
+      throw new Error(`Chats cannot be removed from built-in list ${listId}`);
+    }
+    if (typeof chatId !== "string" || !chatId) throw new Error("chatId (string) is required");
+    const resolved = resolveListChatId(chatId);
+    if (!isChatInList(existing.id, resolved)) return existing;
+    const sock = this.requireOpenSocket();
+    await sock.removeChatLabel(resolved, existing.id);
+    applyLabelAssociation("remove", existing.id, resolved);
+    return getListById(existing.id)!;
+  }
+
   getLinkStatus(): LinkStatus {
     return {
       connected: this.state === "open",
@@ -314,6 +573,81 @@ export class WhatsAppClient {
       selfJid: this.selfJid,
     };
   }
+}
+
+function normalizeListName(raw: unknown): string {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error("List name must be a non-empty string");
+  }
+  return raw.trim();
+}
+
+const MAX_LIST_COLOR = 19;
+
+function normalizeListColor(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > MAX_LIST_COLOR) {
+    throw new Error(`List color must be an integer between 0 and ${MAX_LIST_COLOR}`);
+  }
+  return raw;
+}
+
+/**
+ * LabelEditAction.ListType values that represent user labels/lists: legacy
+ * labels (0/null), Business templates (4), custom lists (5) and newer
+ * lead lists (16). Built-in chips (Unread/Groups/Favorites/etc.) are not
+ * user-editable memberships.
+ */
+function isUserLabelType(type: number | null): boolean {
+  return type == null || type === 0 || type === 4 || type === 5 || type === 16;
+}
+
+function refreshIntervalMs(): number {
+  const raw = Number(process.env.WHATSAPP_MCP_REFRESH_MS ?? 300_000);
+  const ms = Number.isFinite(raw) ? Math.floor(raw) : 300_000;
+  return Math.max(15_000, ms);
+}
+
+/**
+ * Build a `label_edit` app-state patch. New lists default to ListType.CUSTOM
+ * with isActive=true, matching what WhatsApp Web's list editor writes. On
+ * delete we mirror WhatsApp's tombstone shape (deleted=true, no type/isActive).
+ */
+function buildLabelEditPatch(input: {
+  id: string;
+  name?: string;
+  color?: number;
+  deleted?: boolean;
+  predefinedId?: string | null;
+  type?: number | null;
+  orderIndex?: number | null;
+  isActive?: boolean | null;
+  isImmutable?: boolean | null;
+}): WAPatchCreate {
+  const action: Record<string, unknown> = {
+    name: input.name ?? "",
+    color: input.color ?? 0,
+    deleted: !!input.deleted,
+  };
+  if (!input.deleted) {
+    action.type = input.type ?? LIST_TYPE_CUSTOM;
+    action.isActive = input.isActive ?? true;
+    action.isImmutable = input.isImmutable ?? false;
+    if (input.orderIndex != null) action.orderIndex = input.orderIndex;
+  }
+  if (input.predefinedId != null && input.predefinedId !== "") {
+    const predefined = Number(input.predefinedId);
+    if (Number.isFinite(predefined)) action.predefinedId = predefined;
+  }
+  return {
+    syncAction: {
+      timestamp: Date.now(),
+      labelEditAction: action,
+    },
+    index: ["label_edit", input.id],
+    type: "regular",
+    apiVersion: 3,
+    operation: proto.SyncdMutation.SyncdOperation.SET,
+  } as unknown as WAPatchCreate;
 }
 
 function firstNonEmpty(...values: Array<string | null | undefined>): string | null {

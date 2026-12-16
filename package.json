@@ -14,13 +14,14 @@
     "mcp": "node dist/mcp/index.js",
     "dev:daemon": "tsx src/daemon/index.ts",
     "dev:mcp": "tsx src/mcp/index.ts",
+    "postinstall": "node scripts/patch-baileys.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
     "@hapi/boom": "^10.0.1",
     "@modelcontextprotocol/sdk": "^1.12.0",
     "@types/qrcode": "^1.5.6",
-    "baileys": "^6.7.24",
+    "baileys": "6.7.24",
     "better-sqlite3": "^13.2.0",
     "pino": "^9.6.0",
     "qrcode": "^1.5.4",

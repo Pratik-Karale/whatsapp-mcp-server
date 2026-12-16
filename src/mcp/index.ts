@@ -1,16 +1,19 @@
 /**
  * MCP server — the only surface an MCP client ever talks to.
  *
- * SAFETY INVARIANT: this file registers exactly five tools, all read-only
- * (list_chats, get_messages, search_messages, link_status, sync_now). Each
- * handler does nothing but call `callDaemon(...)`, which can only invoke
- * the closed, read-only method set in ../common/ipcProtocol.ts. There is no
- * sixth tool, and none of these five accepts parameters that could be used
- * to send, edit, delete, or react to a WhatsApp message — those
- * capabilities do not exist anywhere in this codebase. See README.md. This
- * invariant holds the same way regardless of transport (stdio or http,
- * below) — the transport only decides how bytes reach this process, not
- * what either side is allowed to ask of it.
+ * SAFETY INVARIANT: every message tool (list_chats, get_messages,
+ * search_messages, link_status, sync_now) is read-only; sync_now only
+ * checkpoints local storage. The Lists tools (list_lists, create_list,
+ * update_list, delete_list, add_chat_to_list, remove_chat_from_list) manage
+ * WhatsApp List/label categorisation only — list metadata and chat
+ * membership — and never touch message content. Each handler does nothing
+ * but call `callDaemon(...)`, which can only invoke the closed method set in
+ * ../common/ipcProtocol.ts. No tool accepts parameters that could send,
+ * edit, delete, or react to a WhatsApp message — those capabilities do not
+ * exist anywhere in this codebase. See README.md. This invariant holds the
+ * same way regardless of transport (stdio or http, below) — the transport
+ * only decides how bytes reach this process, not what either side is allowed
+ * to ask of it.
  */
 import crypto from "node:crypto";
 import http from "node:http";
@@ -56,11 +59,15 @@ function registerTools(server: McpServer): void {
           .describe(
             "Filter chats by kind: 'dm' for 1:1 chats, 'group' for group chats, 'newsletter' for channels, or 'all' (default)."
           ),
+        listId: z
+          .string()
+          .optional()
+          .describe("Only return chats belonging to this WhatsApp List id (see list_lists)."),
       },
     },
-    async ({ limit, kind }) => {
+    async ({ limit, kind, listId }) => {
       try {
-        const chats = await callDaemon("list_chats", { limit, kind });
+        const chats = await callDaemon("list_chats", { limit, kind, listId });
         return textResult(chats);
       } catch (err) {
         return errorResult(err);
@@ -158,6 +165,139 @@ function registerTools(server: McpServer): void {
       }
     }
   );
+
+  server.registerTool(
+    "list_lists",
+    {
+      description:
+        "List WhatsApp chat Lists (custom lists and built-in list chips) mirrored from WhatsApp. Returns id, name, color (0-19), type (5 = custom list, 4 = predefined/business template, 0/null = legacy label, 1-3 etc. = built-in lists), orderIndex, isActive, isImmutable, predefinedId, and chatCount. Read-only.",
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const lists = await callDaemon("list_lists", {});
+        return textResult(lists);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "create_list",
+    {
+      description:
+        "Create a custom WhatsApp List (like Family, Work, Neighbors) and sync it to your phone. Optionally add initial chats by id and pick a color (0-19). Writes only WhatsApp List/label metadata; never sends or edits messages.",
+      inputSchema: {
+        name: z.string().min(1).describe("Name of the new list."),
+        color: z
+          .number()
+          .int()
+          .min(0)
+          .max(19)
+          .optional()
+          .describe("Color id from 0 to 19 (default 0)."),
+        chatIds: z
+          .array(z.string().min(1))
+          .optional()
+          .describe("Optional chat ids (from list_chats) to add to the new list immediately."),
+      },
+    },
+    async (args) => {
+      try {
+        const list = await callDaemon("create_list", args);
+        return textResult(list);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "update_list",
+    {
+      description:
+        "Rename and/or recolor an existing WhatsApp List. Writes only List/label metadata; never sends or edits messages.",
+      inputSchema: {
+        listId: z.string().min(1).describe("List id (from list_lists or create_list)."),
+        name: z.string().min(1).optional().describe("New list name."),
+        color: z
+          .number()
+          .int()
+          .min(0)
+          .max(19)
+          .optional()
+          .describe("New color id from 0 to 19."),
+      },
+    },
+    async (args) => {
+      try {
+        const list = await callDaemon("update_list", args);
+        return textResult(list);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "delete_list",
+    {
+      description:
+        "Delete a custom WhatsApp List (and its chat memberships) from your account. Built-in/immutable lists cannot be deleted. Writes only List/label metadata; never deletes messages.",
+      inputSchema: {
+        listId: z.string().min(1).describe("List id to delete."),
+      },
+    },
+    async ({ listId }) => {
+      try {
+        const result = await callDaemon("delete_list", { listId });
+        return textResult(result);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "add_chat_to_list",
+    {
+      description:
+        "Add an existing chat (1:1 chat or group) to a custom WhatsApp List. Get chat ids from list_chats and list ids from list_lists. Writes only List/label membership; never sends or edits messages.",
+      inputSchema: {
+        listId: z.string().min(1).describe("Target List id."),
+        chatId: z.string().min(1).describe("Chat id to add (e.g. '...@lid', '...@s.whatsapp.net' or '...@g.us')."),
+      },
+    },
+    async (args) => {
+      try {
+        const list = await callDaemon("add_chat_to_list", args);
+        return textResult(list);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "remove_chat_from_list",
+    {
+      description:
+        "Remove a chat from a custom WhatsApp List. Writes only List/label membership; never sends, edits, or deletes messages.",
+      inputSchema: {
+        listId: z.string().min(1).describe("List id."),
+        chatId: z.string().min(1).describe("Chat id to remove."),
+      },
+    },
+    async (args) => {
+      try {
+        const list = await callDaemon("remove_chat_from_list", args);
+        return textResult(list);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
 }
 
 // Built fresh wherever a server instance is needed. The Streamable HTTP
@@ -208,8 +348,8 @@ async function handleHttpRequest(
   try {
     const transport = new StreamableHTTPServerTransport({
       // Stateless: no Mcp-Session-Id bookkeeping. Each HTTP request is one
-      // self-contained JSON-RPC call/response, which is all these five
-      // read-only tools ever need.
+      // self-contained JSON-RPC call/response, which is all these tools ever
+      // need.
       sessionIdGenerator: undefined,
     });
     const server = createServer();

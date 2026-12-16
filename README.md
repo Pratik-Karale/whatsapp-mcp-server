@@ -1,8 +1,10 @@
-# whatsapp-mcp (read-only)
+# whatsapp-mcp (read-only messages, Lists sync/CRUD)
 
 A local MCP (Model Context Protocol) server that lets an AI agent **search and
-read** your own WhatsApp message history. Application code never sends
-messages, deletes, edits, reacts, or marks chats read.
+read** your own WhatsApp message history and manage your WhatsApp **Lists**
+(chat lists/labels). Application code never sends messages, deletes, edits,
+reacts to, or marks messages read. The only outbound writes are WhatsApp List
+metadata and chat-to-list membership, which are kept in sync with your phone.
 
 ## No-send guarantee
 
@@ -11,36 +13,44 @@ restriction:
 
 - Application code only calls `makeWASocket(...)`, `useMultiFileAuthState`,
   `fetchLatestBaileysVersion`, `sock.ev.on(...)` (subscribing to incoming
-  events), reads `sock.user`, and requests an app-state resync via
-  `sock.resyncAppState(...)`. See [`src/daemon/whatsapp.ts`](src/daemon/whatsapp.ts).
+  events), reads `sock.user`, requests app-state resyncs via
+  `sock.resyncAppState(...)`, and writes List metadata/membership through
+  `sock.appPatch(...)` (only `label_edit` patches) and
+  `sock.addChatLabel`/`sock.removeChatLabel` (`label_jid` associations). See
+  [`src/daemon/whatsapp.ts`](src/daemon/whatsapp.ts).
 - There is no call to `sock.sendMessage`, `sendPresenceUpdate`,
-  `readMessages`/receipts, reactions, edits, deletes, group mutations, or any
-  other outbound message or content-mutating Baileys method, anywhere in
-  `src/`. Nothing imports or wires up such a call.
+  `readMessages`/receipts, reactions, message edits, message deletes, message
+  labels (`label_message`), group mutations, or any other outbound message or
+  content-mutating Baileys method, anywhere in `src/`. Nothing imports or wires
+  up such a call.
 - Baileys itself still sends protocol-level acknowledgements/delivery receipts
   for incoming messages and an `unavailable` presence update on connect
   (`markOnlineOnConnect` is disabled). Those are not message sends or read
   receipts; no `readMessages` call is made, so chats are not marked read.
-- The MCP server exposes **exactly five tools** (`list_chats`,
-  `get_messages`, `search_messages`, `link_status`, `sync_now`), all of
-  which only read from the local SQLite database or report connection
-  status. See [`src/mcp/index.ts`](src/mcp/index.ts).
+- The MCP server exposes five **read-only** message/status tools
+  (`list_chats`, `get_messages`, `search_messages`, `link_status`, `sync_now`)
+  that only read from the local SQLite database or report connection status,
+  plus six **Lists** tools (`list_lists`, `create_list`, `update_list`,
+  `delete_list`, `add_chat_to_list`, `remove_chat_from_list`) that write only
+  WhatsApp List/label metadata and chat membership. See
+  [`src/mcp/index.ts`](src/mcp/index.ts).
 - The local IPC protocol between the MCP shim and the daemon
   ([`src/common/ipcProtocol.ts`](src/common/ipcProtocol.ts) and
-  [`src/daemon/ipcServer.ts`](src/daemon/ipcServer.ts)) is a closed
-  allow-list of the same five read-only methods; the server rejects any
-  other method name outright.
+  [`src/daemon/ipcServer.ts`](src/daemon/ipcServer.ts)) is a closed allow-list
+  of those same eleven methods (five read-only + six Lists methods); the server
+  rejects any other method name outright.
 
 Because the capability doesn't exist in the code at all, no prompt, tool
 description, or malicious MCP client input can make this server send a
 WhatsApp message. You can verify this yourself at any time:
 
 ```bash
-grep -rniE "sendMessage|sendReaction|deleteMessage|chatModify|groupAdd|relayMessage" src/
+grep -rniE "sendMessage|sendReaction|deleteMessage|chatModify|groupAdd|relayMessage|label_message" src/
 ```
 
 This should only ever match comments describing the invariant, never a
-function call.
+function call. `appPatch` appears only in the `label_edit` helper, and
+`addChatLabel`/`removeChatLabel` only in the Lists CRUD methods.
 
 ## Network access and logging
 
@@ -60,7 +70,9 @@ function call.
   protocol nodes (registration keys, QR codes, JIDs, message keys, and error
   payloads) to logs. The pairing QR is written only to `data/latest-qr.png`
   (mode `0600`) and is not printed to the terminal or journal. Application
-  logs contain connection status and counts only.
+  logs contain connection status and counts only (including aggregate list
+  counts like `listsKnown`/`listChatLinks`; never list names, chat ids, or
+  contact names).
 
 ## Architecture
 
@@ -69,15 +81,16 @@ messages, but MCP clients spawn the MCP server on demand over stdio. So this
 project is split into two processes:
 
 - **Daemon** (`src/daemon`) — a long-running resident process that holds the
-  Baileys WebSocket connection, writes incoming messages to a local SQLite
-  database, and exposes a read-only RPC API over IPC (Unix domain socket or
+  Baileys WebSocket connection, writes incoming messages and synced Lists to a
+  local SQLite database, and exposes an RPC API over IPC (Unix domain socket or
   TCP, see below), guarded by a random per-install token
-  (`data/daemon.token`, mode `0600`).
+  (`data/daemon.token`, mode `0600`). Message RPCs are read-only; the only
+  write RPCs manage WhatsApp Lists.
 - **MCP shim** (`src/mcp`) — a thin stdio MCP server. Each tool call connects
-  to the daemon over IPC, issues one read-only RPC call, and returns the
-  result. In the default same-container setup the shim auto-starts the
-  daemon (`npm run daemon` equivalent) if it isn't already running and waits
-  for the socket to come up.
+  to the daemon over IPC, issues one RPC call, and returns the result. In the
+  default same-container setup the shim auto-starts the daemon
+  (`npm run daemon` equivalent) if it isn't already running and waits for the
+  socket to come up.
 
 ```
 MCP client (Claude, etc.) --stdio--> mcp shim --ipc + token--> daemon --websocket--> WhatsApp
@@ -275,14 +288,24 @@ Notes:
 
 | Tool | Description |
 | --- | --- |
-| `list_chats` | List known chats (id, name, `kind`: `dm` / `group` / `newsletter`, group flag, last message time). Optional `kind` filter (`all`, `dm`, `group`, `newsletter`) returns one category at a time. |
+| `list_chats` | List known chats (id, name, `kind`: `dm` / `group` / `newsletter`, group flag, last message time). Optional `kind` filter (`all`, `dm`, `group`, `newsletter`) and optional `listId` filter (chats in one WhatsApp List). |
 | `get_messages` | Get messages from one chat, newest first, with pagination / date range. |
 | `search_messages` | Full-text search across all stored messages, optionally filtered by chat and/or sender. |
 | `link_status` | Report whether the daemon is paired/connected, and whether a QR pairing is pending. |
 | `sync_now` | Flush/checkpoint the local database and report current chat/message counts. |
+| `list_lists` | List mirrored WhatsApp Lists with id, name, color, type, order index, active/immutable flags, and chat count. |
+| `create_list` | Create a custom List (name, optional color `0-19`, optional initial `chatIds`) and sync it to WhatsApp. |
+| `update_list` | Rename and/or recolor a List. |
+| `delete_list` | Delete a user-created List and its chat memberships. |
+| `add_chat_to_list` | Add an existing chat to a user-created List. |
+| `remove_chat_from_list` | Remove a chat from a user-created List. |
 
-There is no sixth tool, and none of these accept parameters that reach a
-write-capable code path.
+The five message/status tools are read-only. The six Lists tools write only
+List/label metadata and chat membership; none of the tools can send, edit,
+delete, react to, or mark read a WhatsApp message.
+
+See [`src/mcp/index.ts`](src/mcp/index.ts) and
+[`src/common/ipcProtocol.ts`](src/common/ipcProtocol.ts).
 
 ## Chat segregation and contact names
 
@@ -302,13 +325,53 @@ send every historical contact name, so an unnamed chat simply shows `null`
 until a name arrives; `list_chats`/`get_messages` reflect the updated name as
 soon as one is learned.
 
+Newly added phone contacts are picked up automatically without restarting the
+daemon: live `server_sync` notifications for the contacts collection are
+handled by Baileys, the daemon pulls contacts + Lists app-state shortly after
+connecting and periodically afterwards (`WHATSAPP_MCP_REFRESH_MS`, default
+300000 = 5 minutes, minimum 15000), and each manual resync flushes Baileys'
+buffered contact events so they reach SQLite promptly.
+
+## WhatsApp Lists
+
+Personal WhatsApp Lists (Unread, Favourites, Groups, Communities, and custom
+lists such as Family/Work) are stored in WhatsApp's label app-state records:
+`label_edit` for list metadata and `label_jid` for chat membership. The daemon
+mirrors these into the local `lists` and `list_chats` tables, listening to live
+`server_sync` updates and pulling the `regular` app-state collection on connect
+and periodically.
+
+- `type` is WhatsApp's `LabelEditAction.ListType`: `5` = custom list, `4` =
+  predefined/Business template, `0`/null = legacy label, `1` = Unread, `2` =
+  Groups, `3` = Favourites, `6` = Communities, and other enum values for newer
+  built-ins. Built-in lists are read-only here: chat membership can only be
+  changed on user labels/lists, and only user-created lists can be deleted.
+- Custom list creation/updates/deletion write `label_edit` app-state patches;
+  membership writes use `addChatLabel`/`removeChatLabel` (`label_jid`). Changes
+  made in the MCP tools sync to WhatsApp and the phone; changes made on the
+  phone sync back automatically.
+- When adding/removing a 1:1 chat whose store id is a phone-number JID
+  (`@s.whatsapp.net`), the daemon resolves it to its LID alias if one is known,
+  matching how WhatsApp's list app-state addresses chats. Reads match either
+  side of the alias.
+- Message labels (`label_message`) are intentionally ignored: they are not chat
+  Lists and writing message labels would violate the no-message-write
+  invariant.
+- Baileys is pinned to exact version `6.7.24`. Its `labels.edit` payload drops
+  `type`, `orderIndex`, `isActive`, and `isImmutable`; a small idempotent
+  postinstall script (`scripts/patch-baileys.mjs`) adds those fields so synced
+  Lists are represented accurately. Update the script if Baileys is ever
+  upgraded.
+
 ## Data storage
 
 Messages are stored in `data/messages.db` (SQLite, with an FTS5 index for
-search). The daemon creates `data/` owner-only and runs with umask `077`, so
-stored credentials, the database, logs, and QR images are mode `0600`.
-`data/`, `node_modules/`, and `dist/` are all gitignored — nothing under
-`data/` (session credentials, message history, auth token) is ever committed.
+search), alongside the mirrored `lists` and `list_chats` tables and the
+`contacts`/`contact_aliases` tables. The daemon creates `data/` owner-only and
+runs with umask `077`, so stored credentials, the database, logs, and QR images
+are mode `0600`. `data/`, `node_modules/`, and `dist/` are all gitignored —
+nothing under `data/` (session credentials, message history, auth token) is
+ever committed.
 
 ## Why no send capability
 

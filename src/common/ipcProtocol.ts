@@ -3,10 +3,13 @@
  * resident daemon (server), over a Unix domain socket.
  *
  * IMPORTANT (safety invariant): the set of method names below is a closed,
- * exhaustive allow-list. Every method here is read-only. There is
- * intentionally no method, parameter, or code path anywhere in this protocol
- * that can send, edit, delete, react to, or otherwise write a WhatsApp
- * message. Do not add one. See README.md "No-send guarantee".
+ * exhaustive allow-list. Message methods are strictly read-only. The
+ * `*_list` / `*_chat_*_list` methods write only WhatsApp Lists (label
+ * app-state: list name/color and chat membership) so they stay in sync with
+ * the phone; there is intentionally no method, parameter, or code path
+ * anywhere in this protocol that can send, edit, delete, react to, or
+ * otherwise write a WhatsApp message. Do not add one. See README.md
+ * "No-send guarantee".
  */
 
 export type IpcMethod =
@@ -14,7 +17,13 @@ export type IpcMethod =
   | "get_messages"
   | "search_messages"
   | "link_status"
-  | "sync_now";
+  | "sync_now"
+  | "list_lists"
+  | "create_list"
+  | "update_list"
+  | "delete_list"
+  | "add_chat_to_list"
+  | "remove_chat_from_list";
 
 export interface IpcRequest {
   id: string;
@@ -45,6 +54,29 @@ export interface ChatSummary {
   kind: ChatKind;
   isGroup: boolean;
   lastMessageTimestamp: number | null;
+}
+
+export type ListAssociationType = "label_jid" | "label_message";
+
+/**
+ * WhatsApp stores personal chat Lists (Unread, Groups, Favorites and custom
+ * lists) in the same app-state records as Business labels. `type` is the
+ * LabelEditAction.ListType enum value: 5 = CUSTOM, 4 = PREDEFINED, 0/null =
+ * legacy label, 1/2/3 etc. = built-in lists.
+ */
+export const LIST_TYPE_CUSTOM = 5;
+export const LIST_TYPE_PREDEFINED = 4;
+
+export interface ChatListSummary {
+  id: string;
+  name: string;
+  color: number | null;
+  type: number | null;
+  orderIndex: number | null;
+  isActive: boolean;
+  isImmutable: boolean;
+  predefinedId: string | null;
+  chatCount: number;
 }
 
 export interface StoredMessage {

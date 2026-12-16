@@ -11,7 +11,9 @@ async function main(): Promise<void> {
   startIpcServer(wa);
   await wa.start();
 
-  console.log("whatsapp-mcp daemon running (read-only). IPC socket + WhatsApp connection active.");
+  console.log(
+    "whatsapp-mcp daemon running (read-only messages; Lists sync/CRUD enabled). IPC socket + WhatsApp connection active."
+  );
 }
 
 process.on("SIGINT", () => process.exit(0));

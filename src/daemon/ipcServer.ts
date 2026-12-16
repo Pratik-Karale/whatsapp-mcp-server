@@ -5,13 +5,14 @@
  * depth.
  *
  * SAFETY INVARIANT: `handlers` below is the complete, closed set of RPC
- * methods this server will ever execute. Every one of them is read-only
- * (it queries SQLite or reports connection status; `sync_now` only flushes
- * WAL / reports counts, it does not talk to WhatsApp). There is no
- * `send_message`, `delete_message`, or similar handler, and the request
- * router (`dispatch`) rejects any method not in this object — so even a
- * malformed or malicious client cannot reach a write capability that does
- * not exist in this process to begin with.
+ * methods this server will ever execute. Message access is read-only:
+ * queries hit SQLite or report connection status, and `sync_now` only
+ * checkpoints WAL / reports counts. The list CRUD handlers write only
+ * WhatsApp Lists (label app-state metadata and chat membership), never
+ * messages. There is no `send_message`, `delete_message`, or similar handler,
+ * and the request router (`dispatch`) rejects any method not in this object —
+ * so even a malformed or malicious client cannot reach a write capability
+ * that does not exist in this process to begin with.
  */
 import fs from "node:fs";
 import net from "node:net";
@@ -25,7 +26,15 @@ import {
   IPC_TCP_PORT,
 } from "../common/paths.js";
 import type { IpcMethod, IpcRequest, IpcResponse } from "../common/ipcProtocol.js";
-import { getMessages, listChats, searchMessages, countChats, countMessages, db } from "./db.js";
+import {
+  getMessages,
+  listChats,
+  listLists,
+  searchMessages,
+  countChats,
+  countMessages,
+  db,
+} from "./db.js";
 import type { WhatsAppClient } from "./whatsapp.js";
 
 export function ensureToken(): string {
@@ -38,14 +47,42 @@ export function ensureToken(): string {
   return token;
 }
 
-type Handler = (params: Record<string, unknown>) => unknown;
+type Handler = (params: Record<string, unknown>) => unknown | Promise<unknown>;
+
+function requireString(params: Record<string, unknown>, key: string): string {
+  const value = params[key];
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`${key} (non-empty string) is required`);
+  }
+  return value.trim();
+}
+
+function optionalColor(params: Record<string, unknown>): number | undefined {
+  if (params.color === undefined) return undefined;
+  if (typeof params.color !== "number") {
+    throw new Error("color must be an integer between 0 and 19");
+  }
+  return params.color;
+}
+
+function optionalChatIds(params: Record<string, unknown>): string[] | undefined {
+  if (params.chatIds === undefined) return undefined;
+  if (
+    !Array.isArray(params.chatIds) ||
+    params.chatIds.some((id) => typeof id !== "string" || !id.trim())
+  ) {
+    throw new Error("chatIds must be an array of non-empty chat id strings");
+  }
+  return (params.chatIds as string[]).map((id) => id.trim());
+}
 
 function buildHandlers(wa: WhatsAppClient): Record<IpcMethod, Handler> {
   return {
     list_chats: (params) =>
       listChats(
         typeof params.limit === "number" ? params.limit : undefined,
-        typeof params.kind === "string" ? params.kind : "all"
+        typeof params.kind === "string" ? params.kind : "all",
+        typeof params.listId === "string" && params.listId ? params.listId : null
       ),
 
     get_messages: (params) => {
@@ -90,6 +127,31 @@ function buildHandlers(wa: WhatsAppClient): Record<IpcMethod, Handler> {
         messagesStored: countMessages(),
       };
     },
+
+    list_lists: () => listLists(),
+
+    create_list: (params) =>
+      wa.createList({
+        name: requireString(params, "name"),
+        color: optionalColor(params),
+        chatIds: optionalChatIds(params),
+      }),
+
+    update_list: (params) => {
+      const listId = requireString(params, "listId");
+      const name =
+        params.name === undefined ? undefined : requireString(params, "name");
+      const color = optionalColor(params);
+      return wa.updateList(listId, { name, color });
+    },
+
+    delete_list: (params) => wa.deleteList(requireString(params, "listId")),
+
+    add_chat_to_list: (params) =>
+      wa.addChatToList(requireString(params, "listId"), requireString(params, "chatId")),
+
+    remove_chat_from_list: (params) =>
+      wa.removeChatFromList(requireString(params, "listId"), requireString(params, "chatId")),
   };
 }
 
@@ -99,6 +161,12 @@ const METHODS: ReadonlySet<string> = new Set<IpcMethod>([
   "search_messages",
   "link_status",
   "sync_now",
+  "list_lists",
+  "create_list",
+  "update_list",
+  "delete_list",
+  "add_chat_to_list",
+  "remove_chat_from_list",
 ]);
 
 export function startIpcServer(wa: WhatsAppClient): net.Server {
@@ -113,7 +181,7 @@ export function startIpcServer(wa: WhatsAppClient): net.Server {
       while ((idx = buffer.indexOf("\n")) >= 0) {
         const line = buffer.slice(0, idx);
         buffer = buffer.slice(idx + 1);
-        if (line.trim()) handleLine(socket, line, token, handlers);
+        if (line.trim()) void handleLine(socket, line, token, handlers);
       }
     });
     socket.on("error", () => {
@@ -143,12 +211,12 @@ export function startIpcServer(wa: WhatsAppClient): net.Server {
   return server;
 }
 
-function handleLine(
+async function handleLine(
   socket: net.Socket,
   line: string,
   token: string,
   handlers: Record<IpcMethod, Handler>
-): void {
+): Promise<void> {
   let req: IpcRequest;
   try {
     req = JSON.parse(line);
@@ -171,7 +239,7 @@ function handleLine(
   }
 
   try {
-    const result = handlers[req.method](req.params ?? {});
+    const result = await handlers[req.method](req.params ?? {});
     reply({ id: req.id, ok: true, result });
   } catch (err) {
     reply({ id: req.id, ok: false, error: err instanceof Error ? err.message : String(err) });
