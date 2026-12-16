@@ -33,19 +33,19 @@ restriction:
   for incoming messages and an `unavailable` presence update on connect
   (`markOnlineOnConnect` is disabled). Those are not message sends or read
   receipts; no `readMessages` call is made, so chats are not marked read.
-- The MCP server exposes eleven **read-only** tools (`list_chats`,
+- The MCP server exposes twelve **read-only** tools (`list_chats`,
   `get_messages`, `search_messages`, `get_message`, `poll_events`,
-  `list_contacts`, `get_contact`, `list_groups`, `get_group`, `link_status`,
-  `sync_now`) that only read the local SQLite mirror, group metadata, or
-  report connection status; six **Lists** tools (`list_lists`, `create_list`,
-  `update_list`, `delete_list`, `add_chat_to_list`, `remove_chat_from_list`)
-  that write only WhatsApp List/label metadata and chat membership; and
-  `save_contact` that writes only WhatsApp contact app-state. See
-  [`src/mcp/index.ts`](src/mcp/index.ts).
+  `list_contacts`, `get_contact`, `list_groups`, `get_group`, `list_lists`,
+  `link_status`, `sync_now`) that only read the local SQLite mirror, group
+  metadata, or report connection status; five **Lists write** tools
+  (`create_list`, `update_list`, `delete_list`, `add_chat_to_list`,
+  `remove_chat_from_list`) that write only WhatsApp List/label metadata and
+  chat membership; and `save_contact` that writes only WhatsApp contact
+  app-state. See [`src/mcp/index.ts`](src/mcp/index.ts).
 - The local IPC protocol between the MCP shim and the daemon
   ([`src/common/ipcProtocol.ts`](src/common/ipcProtocol.ts) and
   [`src/daemon/ipcServer.ts`](src/daemon/ipcServer.ts)) is a closed allow-list
-  of nineteen methods (eleven read methods + six Lists writes + one
+  of nineteen methods (twelve read-only methods + five Lists writes + one
   contact-name write + `subscribe`). `subscribe`, `poll_events`, `get_message`
   and the contact/group reads deliver local data only; none marks messages
   read. Read-only app tokens can only reach read methods and their scoped
