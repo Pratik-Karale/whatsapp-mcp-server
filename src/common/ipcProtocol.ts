@@ -5,8 +5,9 @@
  * IMPORTANT (safety invariant): the set of method names below is a closed,
  * exhaustive allow-list. Message methods are strictly read-only. The
  * `*_list` / `*_chat_*_list` methods write only WhatsApp Lists (label
- * app-state: list name/color and chat membership) so they stay in sync with
- * the phone; there is intentionally no method, parameter, or code path
+ * app-state: list name/color and chat membership), and `save_contact` writes
+ * only a WhatsApp contact name (contact app-state) so they stay in sync with
+ * the phone. There is intentionally no method, parameter, or code path
  * anywhere in this protocol that can send, edit, delete, react to, or
  * otherwise write a WhatsApp message. Do not add one. See README.md
  * "No-send guarantee".
@@ -23,7 +24,8 @@ export type IpcMethod =
   | "update_list"
   | "delete_list"
   | "add_chat_to_list"
-  | "remove_chat_from_list";
+  | "remove_chat_from_list"
+  | "save_contact";
 
 export interface IpcRequest {
   id: string;
@@ -77,6 +79,15 @@ export interface ChatListSummary {
   isImmutable: boolean;
   predefinedId: string | null;
   chatCount: number;
+}
+
+export interface SavedContact {
+  saved: true;
+  chatId: string;
+  name: string;
+  phoneJid: string | null;
+  lidJid: string | null;
+  saveOnPrimaryAddressbook: boolean;
 }
 
 export interface StoredMessage {

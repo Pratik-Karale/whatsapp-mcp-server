@@ -8,7 +8,8 @@
  * methods this server will ever execute. Message access is read-only:
  * queries hit SQLite or report connection status, and `sync_now` only
  * checkpoints WAL / reports counts. The list CRUD handlers write only
- * WhatsApp Lists (label app-state metadata and chat membership), never
+ * WhatsApp Lists (label app-state metadata and chat membership) and
+ * `save_contact` writes only a contact name in contact app-state, never
  * messages. There is no `send_message`, `delete_message`, or similar handler,
  * and the request router (`dispatch`) rejects any method not in this object —
  * so even a malformed or malicious client cannot reach a write capability
@@ -152,6 +153,16 @@ function buildHandlers(wa: WhatsAppClient): Record<IpcMethod, Handler> {
 
     remove_chat_from_list: (params) =>
       wa.removeChatFromList(requireString(params, "listId"), requireString(params, "chatId")),
+
+    save_contact: (params) =>
+      wa.saveContact({
+        chatId: requireString(params, "chatId"),
+        name: requireString(params, "name"),
+        phoneJid:
+          typeof params.phoneJid === "string" && params.phoneJid.trim()
+            ? params.phoneJid.trim()
+            : undefined,
+      }),
   };
 }
 
@@ -167,6 +178,7 @@ const METHODS: ReadonlySet<string> = new Set<IpcMethod>([
   "delete_list",
   "add_chat_to_list",
   "remove_chat_from_list",
+  "save_contact",
 ]);
 
 export function startIpcServer(wa: WhatsAppClient): net.Server {

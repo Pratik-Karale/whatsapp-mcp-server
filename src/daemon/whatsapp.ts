@@ -4,12 +4,14 @@
  * SAFETY INVARIANT: application code never sends messages or mutates message
  * content. It calls `makeWASocket`, subscribes to events, reads `sock.user`,
  * fetches the latest WA Web version, requests app-state resyncs
- * (`resyncAppState`), and writes chat Lists / labels through the app-state
- * patch API (`appPatch`, `addChatLabel`, `removeChatLabel`). List membership
- * writes are categorisation metadata only; no code path sends, edits, deletes,
- * reacts to, or marks messages read. Do not add `sock.sendMessage`, read
- * receipts (`sock.readMessages`), reactions, message edits/deletes, or any
- * other outbound message API here or anywhere else in this codebase.
+ * (`resyncAppState`), writes chat Lists / labels through the app-state patch
+ * API (`appPatch`, `addChatLabel`, `removeChatLabel`), and saves contact names
+ * through the contact app-state action (`addOrEditContact`). List membership
+ * and contact-name writes are categorisation/address-book metadata only; no
+ * code path sends, edits, deletes, reacts to, or marks messages read. Do not
+ * add `sock.sendMessage`, read receipts (`sock.readMessages`), reactions,
+ * message edits/deletes, or any other outbound message API here or anywhere
+ * else in this codebase.
  *
  * Baileys itself still sends protocol-level acks/delivery receipts for
  * incoming messages and a presence update on connect. Those are not message
@@ -40,7 +42,9 @@ import {
   applyLabelEdit,
   chatExists,
   contactStats,
+  getLidAlias,
   getListById,
+  getPhoneAlias,
   insertMessage,
   isChatInList,
   listContactNames,
@@ -54,6 +58,7 @@ import {
   LIST_TYPE_CUSTOM,
   type ChatListSummary,
   type LinkStatus,
+  type SavedContact,
 } from "../common/ipcProtocol.js";
 
 // Baileys' history-sync Conversation carries newer display-name and
@@ -435,7 +440,7 @@ export class WhatsAppClient {
 
   private requireOpenSocket(): WASocket {
     if (!this.sock || this.state !== "open") {
-      throw new Error("WhatsApp is not connected; list changes require a live connection");
+      throw new Error("WhatsApp is not connected; changes require a live connection");
     }
     return this.sock;
   }
@@ -460,13 +465,7 @@ export class WhatsAppClient {
     const rawChatIds = Array.isArray(input.chatIds) ? input.chatIds : [];
     const resolvedChatIds = [
       ...new Set(
-        rawChatIds.map((chatId) => {
-          if (typeof chatId !== "string" || !chatId) {
-            throw new Error("chatIds must contain non-empty chat id strings");
-          }
-          if (!chatExists(chatId)) throw new Error(`Unknown chatId: ${chatId}`);
-          return resolveListChatId(chatId);
-        })
+        rawChatIds.map((chatId) => resolveListChatId(requireListMemberId(chatId, "chatIds")))
       ),
     ];
     const sock = this.requireOpenSocket();
@@ -540,9 +539,7 @@ export class WhatsAppClient {
     if (!isUserLabelType(existing.type)) {
       throw new Error(`Chats cannot be added to built-in list ${listId}`);
     }
-    if (typeof chatId !== "string" || !chatId) throw new Error("chatId (string) is required");
-    if (!chatExists(chatId)) throw new Error(`Unknown chatId: ${chatId}`);
-    const resolved = resolveListChatId(chatId);
+    const resolved = resolveListChatId(requireListMemberId(chatId, "chatId"));
     if (isChatInList(existing.id, resolved)) return existing;
     const sock = this.requireOpenSocket();
     await sock.addChatLabel(resolved, existing.id);
@@ -564,6 +561,67 @@ export class WhatsAppClient {
     return getListById(existing.id)!;
   }
 
+  async saveContact(input: {
+    chatId: string;
+    name: string;
+    phoneJid?: string;
+  }): Promise<SavedContact> {
+    const chatId = normalizeContactJid(input.chatId, "chatId");
+    const name = normalizeContactName(input.name);
+    const suppliedPhone = input.phoneJid
+      ? normalizeContactJid(input.phoneJid, "phoneJid")
+      : null;
+    if (suppliedPhone && !suppliedPhone.endsWith("@s.whatsapp.net")) {
+      throw new Error("phoneJid must be a phone-number JID (...@s.whatsapp.net)");
+    }
+
+    let phoneJid: string | null;
+    let lidJid: string | null;
+    if (chatId.endsWith("@s.whatsapp.net")) {
+      phoneJid = chatId;
+      lidJid = getLidAlias(chatId);
+    } else {
+      lidJid = chatId;
+      phoneJid = suppliedPhone ?? getPhoneAlias(chatId);
+    }
+    if (suppliedPhone && phoneJid !== suppliedPhone) {
+      phoneJid = suppliedPhone;
+    }
+    if (!phoneJid) {
+      throw new Error(
+        "A phone-number JID is required to save a contact reliably (raw LID writes do not take effect); pass phoneJid or sync the contact's LID/phone alias first"
+      );
+    }
+
+    const sock = this.requireOpenSocket();
+    // WhatsApp's contact app-state must be addressed by the phone-number JID;
+    // raw @lid keys are known not to take effect. lidJid links the address-book
+    // entry back to the LID chat, and saveOnPrimaryAddressbook asks WhatsApp
+    // to persist the same name in the primary phone's address book.
+    await sock.addOrEditContact(phoneJid, {
+      fullName: name,
+      firstName: name,
+      lidJid: lidJid ?? undefined,
+      saveOnPrimaryAddressbook: true,
+    });
+
+    const applied = applyContact(
+      [lidJid, phoneJid].filter((jid): jid is string => !!jid),
+      name
+    );
+    for (const jid of applied.jids) this.contactNames.set(jid, name);
+    logger.info(contactStats(), "Saved contact name");
+
+    return {
+      saved: true,
+      chatId,
+      name,
+      phoneJid,
+      lidJid,
+      saveOnPrimaryAddressbook: true,
+    };
+  }
+
   getLinkStatus(): LinkStatus {
     return {
       connected: this.state === "open",
@@ -573,6 +631,43 @@ export class WhatsAppClient {
       selfJid: this.selfJid,
     };
   }
+}
+
+function normalizeContactJid(raw: unknown, field: string): string {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error(`${field} (non-empty string) is required`);
+  }
+  const jid = raw.trim();
+  if (!/^\d+@(?:lid|s\.whatsapp\.net)$/.test(jid)) {
+    throw new Error(`${field} must be a 1:1 user JID (...@lid or ...@s.whatsapp.net)`);
+  }
+  return jid;
+}
+
+function normalizeContactName(raw: unknown): string {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error("name (non-empty string) is required");
+  }
+  const name = raw.trim();
+  if (name.length > 256) throw new Error("name must be at most 256 characters");
+  return name;
+}
+
+/**
+ * A List can contain chats that were never messaged and therefore have no row
+ * in the local `chats` table (e.g. group classmates added from live group
+ * metadata). Accept any JID already in `chats`, or a well-formed WhatsApp user
+ * / group JID such as `123@lid`, `919...@s.whatsapp.net`, `...@g.us`.
+ */
+function requireListMemberId(raw: unknown, field: string): string {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error(`${field} must contain non-empty chat id strings`);
+  }
+  const chatId = raw.trim();
+  if (chatExists(chatId)) return chatId;
+  if (/^\d+@(?:lid|s\.whatsapp\.net|newsletter)$/.test(chatId)) return chatId;
+  if (/^\d+(?:-\d+)?@g\.us$/.test(chatId)) return chatId;
+  throw new Error(`Invalid chatId: ${chatId}`);
 }
 
 function normalizeListName(raw: unknown): string {

@@ -336,6 +336,9 @@ const deleteListChatAliasStmt = db.prepare(
 const lidAliasStmt = db.prepare(
   `SELECT alias FROM contact_aliases WHERE jid = ? AND alias LIKE '%@lid' LIMIT 1`
 );
+const pnAliasStmt = db.prepare(
+  `SELECT alias FROM contact_aliases WHERE jid = ? AND alias LIKE '%@s.whatsapp.net' LIMIT 1`
+);
 const deleteListStmt = db.prepare(`DELETE FROM lists WHERE id = ?`);
 const deleteListChatsStmt = db.prepare(`DELETE FROM list_chats WHERE list_id = ?`);
 const chatExistsStmt = db.prepare(`SELECT 1 AS ok FROM chats WHERE id = ?`);
@@ -450,6 +453,18 @@ export function resolveListChatId(chatId: string): string {
   return row?.alias ?? chatId;
 }
 
+/** Known LID alias for a phone-number JID, if any. */
+export function getLidAlias(jid: string): string | null {
+  const row = lidAliasStmt.get(jid) as { alias: string } | undefined;
+  return row?.alias ?? null;
+}
+
+/** Known phone-number alias for a LID, if any. */
+export function getPhoneAlias(jid: string): string | null {
+  const row = pnAliasStmt.get(jid) as { alias: string } | undefined;
+  return row?.alias ?? null;
+}
+
 export function nextListId(): string {
   const rows = allListIdsStmt.all() as Array<{ id: string }>;
   let max = 0;
@@ -471,11 +486,13 @@ export function isChatInList(listId: string, chatId: string): boolean {
       `SELECT 1 AS ok FROM list_chats lc
        WHERE lc.list_id = ?
          AND (lc.chat_id = ? OR EXISTS (
-           SELECT 1 FROM contact_aliases ca WHERE ca.jid = lc.chat_id AND ca.alias = ?
+           SELECT 1 FROM contact_aliases ca
+           WHERE (ca.jid = lc.chat_id AND ca.alias = ?)
+              OR (ca.alias = lc.chat_id AND ca.jid = ?)
          ))
        LIMIT 1`
     )
-    .get(listId, chatId, chatId);
+    .get(listId, chatId, chatId, chatId);
   return !!row;
 }
 
@@ -487,34 +504,89 @@ export function listChats(
   const limitN = Math.min(Math.max(limit, 1), 500);
   const requestedKind = normalizeChatKind(kind);
   const requestedList = typeof listId === "string" && listId ? listId : null;
-  if (requestedList) {
-    if (!listExists(requestedList)) throw new Error(`Unknown listId: ${requestedList}`);
+  if (requestedList && !listExists(requestedList)) {
+    throw new Error(`Unknown listId: ${requestedList}`);
   }
-  const rows = db
-    .prepare(
-      `SELECT c.id AS id, COALESCE(ct.name, c.name) AS name, c.is_group AS isGroup,
-              ${CHAT_KIND_SQL} AS kind, c.last_message_ts AS lastMessageTimestamp
-       FROM chats c
-       LEFT JOIN contacts ct ON ct.jid = c.id
-       WHERE (@kind = 'all' OR ${CHAT_KIND_SQL} = @kind)
-         AND (@listId IS NULL OR EXISTS (
-           SELECT 1 FROM list_chats lc
-           WHERE lc.list_id = @listId
-             AND (lc.chat_id = c.id OR EXISTS (
-               SELECT 1 FROM contact_aliases ca
-               WHERE ca.jid = lc.chat_id AND ca.alias = c.id
-             ))
-         ))
-       ORDER BY COALESCE(c.last_message_ts, 0) DESC
-       LIMIT @limit`
-    )
-    .all({ limit: limitN, kind: requestedKind, listId: requestedList }) as Array<{
+
+  let rows: Array<{
     id: string;
     name: string | null;
     kind: ChatKind;
     isGroup: number;
     lastMessageTimestamp: number | null;
   }>;
+
+  if (requestedList) {
+    rows = db
+      .prepare(
+        `WITH matches AS (
+           SELECT c.id AS id, COALESCE(ct.name, c.name) AS name, c.is_group AS isGroup,
+                  ${CHAT_KIND_SQL} AS kind, c.last_message_ts AS lastMessageTimestamp
+           FROM chats c
+           LEFT JOIN contacts ct ON ct.jid = c.id
+           WHERE EXISTS (
+             SELECT 1 FROM list_chats lc
+             WHERE lc.list_id = @listId
+               AND (lc.chat_id = c.id OR EXISTS (
+                 SELECT 1 FROM contact_aliases ca
+                 WHERE (ca.jid = lc.chat_id AND ca.alias = c.id)
+                    OR (ca.alias = lc.chat_id AND ca.jid = c.id)
+               ))
+           )
+         ),
+         member_only AS (
+           SELECT lc.chat_id AS id,
+             COALESCE(
+               (SELECT name FROM contacts WHERE jid = lc.chat_id),
+               (SELECT ct.name FROM contact_aliases ca JOIN contacts ct ON ct.jid = ca.alias
+                WHERE ca.jid = lc.chat_id LIMIT 1),
+               (SELECT ct.name FROM contact_aliases ca JOIN contacts ct ON ct.jid = ca.jid
+                WHERE ca.alias = lc.chat_id LIMIT 1)
+             ) AS name,
+             CASE WHEN lc.chat_id LIKE '%@g.us' THEN 1 ELSE 0 END AS isGroup,
+             CASE
+               WHEN lc.chat_id LIKE '%@g.us' THEN 'group'
+               WHEN lc.chat_id LIKE '%@newsletter' THEN 'newsletter'
+               ELSE 'dm'
+             END AS kind,
+             NULL AS lastMessageTimestamp
+           FROM list_chats lc
+           WHERE lc.list_id = @listId
+             AND NOT EXISTS (SELECT 1 FROM matches m WHERE m.id = lc.chat_id)
+             AND NOT EXISTS (
+               SELECT 1 FROM chats c
+               WHERE EXISTS (
+                 SELECT 1 FROM contact_aliases ca
+                 WHERE (ca.jid = lc.chat_id AND ca.alias = c.id)
+                    OR (ca.alias = lc.chat_id AND ca.jid = c.id)
+               )
+             )
+         ),
+         all_matches AS (
+           SELECT * FROM matches
+           UNION ALL
+           SELECT * FROM member_only
+         )
+         SELECT * FROM all_matches
+         WHERE (@kind = 'all' OR kind = @kind)
+         ORDER BY CASE WHEN lastMessageTimestamp IS NULL THEN 1 ELSE 0 END,
+                  COALESCE(lastMessageTimestamp, 0) DESC, name COLLATE NOCASE ASC
+         LIMIT @limit`
+      )
+      .all({ limit: limitN, kind: requestedKind, listId: requestedList }) as typeof rows;
+  } else {
+    rows = db
+      .prepare(
+        `SELECT c.id AS id, COALESCE(ct.name, c.name) AS name, c.is_group AS isGroup,
+                ${CHAT_KIND_SQL} AS kind, c.last_message_ts AS lastMessageTimestamp
+         FROM chats c
+         LEFT JOIN contacts ct ON ct.jid = c.id
+         WHERE (@kind = 'all' OR ${CHAT_KIND_SQL} = @kind)
+         ORDER BY COALESCE(c.last_message_ts, 0) DESC
+         LIMIT @limit`
+      )
+      .all({ limit: limitN, kind: requestedKind }) as typeof rows;
+  }
 
   return rows.map((r) => ({
     id: r.id,

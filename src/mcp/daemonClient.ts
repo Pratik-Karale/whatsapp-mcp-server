@@ -2,8 +2,9 @@
  * Thin client used by the MCP stdio shim to talk to the resident daemon
  * over the local Unix socket, auto-starting the daemon if it isn't already
  * running. This file only ever issues the closed IPC methods defined in
- * ../common/ipcProtocol.ts (read-only message/status methods plus Lists
- * metadata CRUD) — see that file and ipcServer.ts for the no-send invariant.
+ * ../common/ipcProtocol.ts (read-only message/status methods, Lists metadata
+ * CRUD, and contact-name saves) — see that file and ipcServer.ts for the
+ * no-send invariant.
  */
 import fs from "node:fs";
 import net from "node:net";

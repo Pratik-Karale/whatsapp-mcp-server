@@ -6,7 +6,8 @@
  * checkpoints local storage. The Lists tools (list_lists, create_list,
  * update_list, delete_list, add_chat_to_list, remove_chat_from_list) manage
  * WhatsApp List/label categorisation only — list metadata and chat
- * membership — and never touch message content. Each handler does nothing
+ * membership — and `save_contact` writes only a contact name in contact
+ * app-state. None of them touch message content. Each handler does nothing
  * but call `callDaemon(...)`, which can only invoke the closed method set in
  * ../common/ipcProtocol.ts. No tool accepts parameters that could send,
  * edit, delete, or react to a WhatsApp message — those capabilities do not
@@ -293,6 +294,35 @@ function registerTools(server: McpServer): void {
       try {
         const list = await callDaemon("remove_chat_from_list", args);
         return textResult(list);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "save_contact",
+    {
+      description:
+        "Save or rename a 1:1 WhatsApp contact and sync the name via WhatsApp contact app-state (including the primary phone address book). Provide a phone-number JID, or pass phoneJid when starting from an @lid chat. Writes only contact name metadata; never sends or edits messages.",
+      inputSchema: {
+        chatId: z
+          .string()
+          .min(1)
+          .describe("1:1 contact id from list_chats (...@lid or ...@s.whatsapp.net)."),
+        name: z.string().min(1).max(256).describe("Display name to save for the contact."),
+        phoneJid: z
+          .string()
+          .optional()
+          .describe(
+            "Phone-number JID (...@s.whatsapp.net) for a LID chat whose phone number is not yet linked locally. WhatsApp contact writes must be keyed by phone number."
+          ),
+      },
+    },
+    async (args) => {
+      try {
+        const saved = await callDaemon("save_contact", args);
+        return textResult(saved);
       } catch (err) {
         return errorResult(err);
       }

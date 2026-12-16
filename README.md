@@ -1,10 +1,11 @@
-# whatsapp-mcp (read-only messages, Lists sync/CRUD)
+# whatsapp-mcp (read-only messages, Lists sync/CRUD, contact names)
 
 A local MCP (Model Context Protocol) server that lets an AI agent **search and
-read** your own WhatsApp message history and manage your WhatsApp **Lists**
-(chat lists/labels). Application code never sends messages, deletes, edits,
-reacts to, or marks messages read. The only outbound writes are WhatsApp List
-metadata and chat-to-list membership, which are kept in sync with your phone.
+read** your own WhatsApp message history, manage your WhatsApp **Lists**
+(chat lists/labels), and save contact names. Application code never sends
+messages, deletes, edits, reacts to, or marks messages read. The only outbound
+writes are WhatsApp List metadata, chat-to-list membership, and contact names,
+which are kept in sync with your phone.
 
 ## No-send guarantee
 
@@ -14,9 +15,10 @@ restriction:
 - Application code only calls `makeWASocket(...)`, `useMultiFileAuthState`,
   `fetchLatestBaileysVersion`, `sock.ev.on(...)` (subscribing to incoming
   events), reads `sock.user`, requests app-state resyncs via
-  `sock.resyncAppState(...)`, and writes List metadata/membership through
+  `sock.resyncAppState(...)`, writes List metadata/membership through
   `sock.appPatch(...)` (only `label_edit` patches) and
-  `sock.addChatLabel`/`sock.removeChatLabel` (`label_jid` associations). See
+  `sock.addChatLabel`/`sock.removeChatLabel` (`label_jid` associations), and
+  saves contact names through `sock.addOrEditContact` (contact app-state). See
   [`src/daemon/whatsapp.ts`](src/daemon/whatsapp.ts).
 - There is no call to `sock.sendMessage`, `sendPresenceUpdate`,
   `readMessages`/receipts, reactions, message edits, message deletes, message
@@ -30,27 +32,30 @@ restriction:
 - The MCP server exposes five **read-only** message/status tools
   (`list_chats`, `get_messages`, `search_messages`, `link_status`, `sync_now`)
   that only read from the local SQLite database or report connection status,
-  plus six **Lists** tools (`list_lists`, `create_list`, `update_list`,
+  six **Lists** tools (`list_lists`, `create_list`, `update_list`,
   `delete_list`, `add_chat_to_list`, `remove_chat_from_list`) that write only
-  WhatsApp List/label metadata and chat membership. See
+  WhatsApp List/label metadata and chat membership, and `save_contact` that
+  writes only WhatsApp contact app-state. See
   [`src/mcp/index.ts`](src/mcp/index.ts).
 - The local IPC protocol between the MCP shim and the daemon
   ([`src/common/ipcProtocol.ts`](src/common/ipcProtocol.ts) and
   [`src/daemon/ipcServer.ts`](src/daemon/ipcServer.ts)) is a closed allow-list
-  of those same eleven methods (five read-only + six Lists methods); the server
-  rejects any other method name outright.
+  of those same twelve methods (five read-only + six Lists + one contact-name
+  method); the server rejects any other method name outright.
 
 Because the capability doesn't exist in the code at all, no prompt, tool
 description, or malicious MCP client input can make this server send a
 WhatsApp message. You can verify this yourself at any time:
 
 ```bash
-grep -rniE "sendMessage|sendReaction|deleteMessage|chatModify|groupAdd|relayMessage|label_message" src/
+grep -rniE "sendMessage|sendReaction|deleteMessage|chatModify|groupAdd|relayMessage|label_message|removeContact" src/
 ```
 
 This should only ever match comments describing the invariant, never a
-function call. `appPatch` appears only in the `label_edit` helper, and
-`addChatLabel`/`removeChatLabel` only in the Lists CRUD methods.
+function call. `appPatch` appears only for `label_edit` patches,
+`addChatLabel`/`removeChatLabel` only in the Lists CRUD methods, and
+`addOrEditContact` only in `saveContact` (contact-name metadata, never
+messages).
 
 ## Network access and logging
 
@@ -85,7 +90,7 @@ project is split into two processes:
   local SQLite database, and exposes an RPC API over IPC (Unix domain socket or
   TCP, see below), guarded by a random per-install token
   (`data/daemon.token`, mode `0600`). Message RPCs are read-only; the only
-  write RPCs manage WhatsApp Lists.
+  write RPCs manage WhatsApp Lists and save contact names.
 - **MCP shim** (`src/mcp`) — a thin stdio MCP server. Each tool call connects
   to the daemon over IPC, issues one RPC call, and returns the result. In the
   default same-container setup the shim auto-starts the daemon
@@ -299,10 +304,12 @@ Notes:
 | `delete_list` | Delete a user-created List and its chat memberships. |
 | `add_chat_to_list` | Add an existing chat to a user-created List. |
 | `remove_chat_from_list` | Remove a chat from a user-created List. |
+| `save_contact` | Save/rename a 1:1 contact via contact app-state (phone-number JID keyed, with `lidJid` link and `saveOnPrimaryAddressbook`), syncing the name to WhatsApp and the phone address book. |
 
 The five message/status tools are read-only. The six Lists tools write only
-List/label metadata and chat membership; none of the tools can send, edit,
-delete, react to, or mark read a WhatsApp message.
+List/label metadata and chat membership, and `save_contact` writes only
+contact-name metadata; none of the tools can send, edit, delete, react to, or
+mark read a WhatsApp message.
 
 See [`src/mcp/index.ts`](src/mcp/index.ts) and
 [`src/common/ipcProtocol.ts`](src/common/ipcProtocol.ts).
@@ -367,7 +374,10 @@ and periodically.
 
 Messages are stored in `data/messages.db` (SQLite, with an FTS5 index for
 search), alongside the mirrored `lists` and `list_chats` tables and the
-`contacts`/`contact_aliases` tables. The daemon creates `data/` owner-only and
+`contacts`/`contact_aliases` tables. `save_contact` keys WhatsApp contact
+app-state by the phone-number JID (raw `@lid` contact writes do not take
+effect in Baileys 6.7.24) and carries `lidJid` plus
+`saveOnPrimaryAddressbook: true`. The daemon creates `data/` owner-only and
 runs with umask `077`, so stored credentials, the database, logs, and QR images
 are mode `0600`. `data/`, `node_modules/`, and `dist/` are all gitignored —
 nothing under `data/` (session credentials, message history, auth token) is
