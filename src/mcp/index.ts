@@ -1,20 +1,23 @@
 /**
  * MCP server — the only surface an MCP client ever talks to.
  *
- * SAFETY INVARIANT: every message tool (list_chats, get_messages,
- * search_messages, link_status, sync_now) is read-only; sync_now only
- * checkpoints local storage. The Lists tools (list_lists, create_list,
- * update_list, delete_list, add_chat_to_list, remove_chat_from_list) manage
- * WhatsApp List/label categorisation only — list metadata and chat
- * membership — and `save_contact` writes only a contact name in contact
- * app-state. None of them touch message content. Each handler does nothing
- * but call `callDaemon(...)`, which can only invoke the closed method set in
- * ../common/ipcProtocol.ts. No tool accepts parameters that could send,
- * edit, delete, or react to a WhatsApp message — those capabilities do not
- * exist anywhere in this codebase. See README.md. This invariant holds the
- * same way regardless of transport (stdio or http, below) — the transport
- * only decides how bytes reach this process, not what either side is allowed
- * to ask of it.
+ * SAFETY INVARIANT: every message/status/contact/group/event read tool
+ * (list_chats, get_messages, search_messages, get_message, poll_events,
+ * list_contacts, get_contact, list_groups, get_group, link_status, sync_now)
+ * is read-only; sync_now only checkpoints local storage, and event reads
+ * never mark messages read or send receipts. The Lists tools (list_lists,
+ * create_list, update_list, delete_list, add_chat_to_list,
+ * remove_chat_from_list) manage WhatsApp List/label categorisation only —
+ * list metadata and chat membership — and `save_contact` writes only a
+ * contact name in contact app-state. None of them touch message content.
+ * Each handler does nothing but call `callDaemon(...)`, which can only invoke
+ * the closed method set in ../common/ipcProtocol.ts. No tool accepts
+ * parameters that could send, edit, delete, react to, or mark read a
+ * WhatsApp message — those capabilities do not exist anywhere in this
+ * codebase. The long-lived `subscribe` stream is a raw daemon-socket
+ * protocol, not an MCP tool. See README.md. This invariant holds the same way
+ * regardless of transport (stdio or http, below) — the transport only decides
+ * how bytes reach this process, not what either side is allowed to ask of it.
  */
 import crypto from "node:crypto";
 import http from "node:http";
@@ -330,6 +333,132 @@ function registerTools(server: McpServer): void {
       try {
         const saved = await callDaemon("save_contact", args);
         return textResult(saved);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "list_contacts",
+    {
+      description:
+        "List mirrored WhatsApp contacts with resolved display name and linked phone/LID identifiers (jid, name, phoneJid, lidJid, jids). Read-only.",
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const contacts = await callDaemon("list_contacts", {});
+        return textResult(contacts);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "get_contact",
+    {
+      description:
+        "Resolve one contact by any of its identifiers (...@lid or ...@s.whatsapp.net), returning name and linked identifiers. Read-only.",
+      inputSchema: {
+        jid: z.string().min(1).describe("A LID or phone-number JID of the contact."),
+      },
+    },
+    async ({ jid }) => {
+      try {
+        const contact = await callDaemon("get_contact", { jid });
+        return textResult(contact);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "list_groups",
+    {
+      description:
+        "List locally mirrored WhatsApp group metadata (subject, description, owner, participants with admin flags, settings). Read-only and served from the local mirror; use get_group to fetch an unknown group from WhatsApp.",
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const groups = await callDaemon("list_groups", {});
+        return textResult(groups);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "get_group",
+    {
+      description:
+        "Get metadata for one WhatsApp group (subject, participants, admins, settings). Returns the cached mirror if present, otherwise fetches read-only group metadata from WhatsApp when connected. Read-only.",
+      inputSchema: {
+        groupId: z.string().min(1).describe("Group JID (...@g.us)."),
+      },
+    },
+    async ({ groupId }) => {
+      try {
+        const group = await callDaemon("get_group", { groupId });
+        return textResult(group);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "get_message",
+    {
+      description:
+        "Get one stored message by id, including kind and the structured content fallback for non-plain-text messages (media metadata/caption, poll, location, contact, reaction, etc.). Read-only; never downloads media or marks messages read.",
+      inputSchema: {
+        messageId: z.string().min(1).describe("WhatsApp message id."),
+      },
+    },
+    async ({ messageId }) => {
+      try {
+        const message = await callDaemon("get_message", { messageId });
+        return textResult(message);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "poll_events",
+    {
+      description:
+        "Cursor-based read-only catch-up for local services: return events for subscribed topics after `since` (exclusive) in global sequence order. Use the returned nextCursor on the next call. For push-style live delivery use the daemon Unix-socket `subscribe` protocol. Topic examples: 'lists', 'list:12', 'contacts', 'contact:<jid>', 'groups', 'group:<gid>', 'group:<gid>:messages', 'contact:<jid>:messages'. Read-only; never marks messages read.",
+      inputSchema: {
+        topics: z
+          .array(z.string().min(1))
+          .min(1)
+          .max(200)
+          .describe("Topics to poll (same syntax as the subscribe protocol)."),
+        since: z
+          .number()
+          .int()
+          .min(0)
+          .describe("Return events with seq strictly greater than this cursor (0 = from start)."),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(500)
+          .optional()
+          .describe("Max events to return (default 100)."),
+      },
+    },
+    async (args) => {
+      try {
+        const result = await callDaemon("poll_events", args);
+        return textResult(result);
       } catch (err) {
         return errorResult(err);
       }

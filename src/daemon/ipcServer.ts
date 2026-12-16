@@ -1,19 +1,21 @@
 /**
  * Local loopback IPC server. Listens on a Unix domain socket under ./data
- * (not reachable off-host) and additionally requires a random per-run
- * token (./data/daemon.token, mode 0600) on every request as defense in
- * depth.
+ * (not reachable off-host) and additionally requires a random per-run token
+ * (./data/daemon.token, mode 0600) on every request as defense in depth.
+ * Local services can also use a read-only app token with scopes/topic limits.
  *
  * SAFETY INVARIANT: `handlers` below is the complete, closed set of RPC
  * methods this server will ever execute. Message access is read-only:
  * queries hit SQLite or report connection status, and `sync_now` only
- * checkpoints WAL / reports counts. The list CRUD handlers write only
- * WhatsApp Lists (label app-state metadata and chat membership) and
+ * checkpoints WAL / reports counts. Group/contact reads, event catch-up
+ * (`poll_events`), and the long-lived read-only event stream (`subscribe`)
+ * never mutate WhatsApp state or mark messages read. The list CRUD handlers
+ * write only WhatsApp Lists (label app-state metadata and chat membership) and
  * `save_contact` writes only a contact name in contact app-state, never
  * messages. There is no `send_message`, `delete_message`, or similar handler,
- * and the request router (`dispatch`) rejects any method not in this object —
- * so even a malformed or malicious client cannot reach a write capability
- * that does not exist in this process to begin with.
+ * and the request router rejects any method not in this closed object — so
+ * even a malformed or malicious client cannot reach a write capability that
+ * does not exist in this process to begin with.
  */
 import fs from "node:fs";
 import net from "node:net";
@@ -26,16 +28,37 @@ import {
   IPC_TCP_HOST,
   IPC_TCP_PORT,
 } from "../common/paths.js";
-import type { IpcMethod, IpcRequest, IpcResponse } from "../common/ipcProtocol.js";
+import type {
+  IpcMethod,
+  IpcRequest,
+  IpcResponse,
+} from "../common/ipcProtocol.js";
 import {
+  getContact,
+  getMessageById,
   getMessages,
   listChats,
+  listContacts,
+  listGroups,
   listLists,
   searchMessages,
   countChats,
   countMessages,
   db,
 } from "./db.js";
+import {
+  authenticateToken,
+  canCallMethod,
+  canReadListScopedChats,
+  canUseTopic,
+  type Principal,
+} from "./auth.js";
+import {
+  parseSince,
+  parseTopics,
+  pollEvents,
+  startSubscription,
+} from "./subscriptions.js";
 import type { WhatsAppClient } from "./whatsapp.js";
 
 export function ensureToken(): string {
@@ -48,7 +71,7 @@ export function ensureToken(): string {
   return token;
 }
 
-type Handler = (params: Record<string, unknown>) => unknown | Promise<unknown>;
+type Handler = (params: Record<string, unknown>, principal: Principal) => unknown | Promise<unknown>;
 
 function requireString(params: Record<string, unknown>, key: string): string {
   const value = params[key];
@@ -92,12 +115,17 @@ function optionalChatIds(params: Record<string, unknown>): string[] | undefined 
 
 function buildHandlers(wa: WhatsAppClient): Record<IpcMethod, Handler> {
   return {
-    list_chats: (params) =>
-      listChats(
+    list_chats: (params, principal) => {
+      const listId = typeof params.listId === "string" && params.listId ? params.listId : null;
+      if (listId && !canReadListScopedChats(principal)) {
+        throw new Error("forbidden: lists:read scope is required to filter chats by listId");
+      }
+      return listChats(
         typeof params.limit === "number" ? params.limit : undefined,
         typeof params.kind === "string" ? params.kind : "all",
-        typeof params.listId === "string" && params.listId ? params.listId : null
-      ),
+        listId
+      );
+    },
 
     get_messages: (params) => {
       const chatId = params.chatId;
@@ -177,37 +205,59 @@ function buildHandlers(wa: WhatsAppClient): Record<IpcMethod, Handler> {
             ? params.phoneJid.trim()
             : undefined,
       }),
+
+    list_contacts: () => listContacts(),
+
+    get_contact: (params) => getContact(requireString(params, "jid")),
+
+    list_groups: () => wa.listGroups(),
+
+    get_group: (params) => wa.getGroup(requireString(params, "groupId")),
+
+    get_message: (params) => getMessageById(requireString(params, "messageId")),
+
+    poll_events: (params, principal) => {
+      const topics = parseTopics(params.topics);
+      const since = parseSince(params.since);
+      if (since === undefined) {
+        throw new Error("since (non-negative integer sequence cursor) is required");
+      }
+      return pollEvents({
+        topics,
+        since,
+        limit: typeof params.limit === "number" ? params.limit : undefined,
+        principal,
+      });
+    },
+
+    // Long-lived; intercepted in handleLine before handler dispatch.
+    subscribe: () => {
+      throw new Error("subscribe is handled as a streaming request");
+    },
   };
 }
-
-const METHODS: ReadonlySet<string> = new Set<IpcMethod>([
-  "list_chats",
-  "get_messages",
-  "search_messages",
-  "link_status",
-  "sync_now",
-  "list_lists",
-  "create_list",
-  "update_list",
-  "delete_list",
-  "add_chat_to_list",
-  "remove_chat_from_list",
-  "save_contact",
-]);
 
 export function startIpcServer(wa: WhatsAppClient): net.Server {
   const token = ensureToken();
   const handlers = buildHandlers(wa);
+  const methods: ReadonlySet<string> = new Set(Object.keys(handlers));
 
   const server = net.createServer((socket) => {
     let buffer = "";
+    const connection = { streaming: false };
     socket.on("data", (chunk) => {
       buffer += chunk.toString("utf8");
+      if (buffer.length > 2_000_000) {
+        socket.destroy();
+        return;
+      }
       let idx: number;
       while ((idx = buffer.indexOf("\n")) >= 0) {
         const line = buffer.slice(0, idx);
         buffer = buffer.slice(idx + 1);
-        if (line.trim()) void handleLine(socket, line, token, handlers);
+        if (!line.trim()) continue;
+        if (connection.streaming) continue;
+        void handleLine(socket, line, token, handlers, methods, connection, wa);
       }
     });
     socket.on("error", () => {
@@ -240,32 +290,98 @@ export function startIpcServer(wa: WhatsAppClient): net.Server {
 async function handleLine(
   socket: net.Socket,
   line: string,
-  token: string,
-  handlers: Record<IpcMethod, Handler>
+  masterToken: string,
+  handlers: Record<IpcMethod, Handler>,
+  methods: ReadonlySet<string>,
+  connection: { streaming: boolean },
+  wa: WhatsAppClient
 ): Promise<void> {
-  let req: IpcRequest;
+  let req: Partial<IpcRequest>;
   try {
-    req = JSON.parse(line);
+    req = JSON.parse(line) as Partial<IpcRequest>;
   } catch {
     return; // ignore unparsable input
   }
+  if (!req || typeof req !== "object") return;
+  if (typeof req.id !== "string" || !req.id) return;
 
-  const reply = (res: IpcResponse) => socket.write(JSON.stringify(res) + "\n");
+  const reply = (res: IpcResponse) => {
+    if (!socket.destroyed && socket.writable) {
+      try {
+        socket.write(JSON.stringify(res) + "\n");
+      } catch {
+        /* client went away */
+      }
+    }
+  };
 
-  if (!req.id) return;
-
-  if (req.token !== token) {
+  const principal = authenticateToken(req.token, masterToken);
+  if (!principal) {
     reply({ id: req.id, ok: false, error: "unauthorized" });
     return;
   }
 
-  if (!METHODS.has(req.method)) {
-    reply({ id: req.id, ok: false, error: `unknown method: ${req.method}` });
+  const method = req.method;
+  if (typeof method !== "string" || !methods.has(method)) {
+    reply({ id: req.id, ok: false, error: `unknown method: ${String(method)}` });
+    return;
+  }
+
+  if (!canCallMethod(principal, method as IpcMethod)) {
+    reply({ id: req.id, ok: false, error: `forbidden: token lacks permission for ${method}` });
+    return;
+  }
+
+  const params =
+    req.params && typeof req.params === "object" && !Array.isArray(req.params)
+      ? req.params
+      : {};
+
+  if (method === "subscribe") {
+    let topics: string[];
+    let since: number | undefined;
+    try {
+      topics = parseTopics(params.topics);
+      since = parseSince(params.since);
+      for (const topic of topics) {
+        if (!canUseTopic(principal, topic)) throw new Error(`forbidden topic: ${topic}`);
+      }
+    } catch (err) {
+      reply({ id: req.id, ok: false, error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    // Reserve this connection as a stream before any async metadata prefetch
+    // so a pipelined second request line cannot race the subscription.
+    connection.streaming = true;
+    // Populate missing group metadata for one-group state snapshots using the
+    // daemon's read-only groupMetadata query.
+    for (const topic of topics) {
+      const m = /^group:([^:]+)$/.exec(topic);
+      if (m) {
+        try {
+          await wa.getGroup(m[1]);
+        } catch {
+          /* snapshot will contain null if metadata is unavailable */
+        }
+      }
+    }
+    try {
+      await startSubscription({
+        socket,
+        requestId: req.id,
+        topics,
+        since,
+        principal,
+      });
+    } catch (err) {
+      connection.streaming = false;
+      reply({ id: req.id, ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
     return;
   }
 
   try {
-    const result = await handlers[req.method](req.params ?? {});
+    const result = await handlers[method as IpcMethod](params, principal);
     reply({ id: req.id, ok: true, result });
   } catch (err) {
     reply({ id: req.id, ok: false, error: err instanceof Error ? err.message : String(err) });

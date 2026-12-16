@@ -1,11 +1,13 @@
-# whatsapp-mcp (read-only messages, Lists sync/CRUD, contact names)
+# whatsapp-mcp (read-only messages, Lists sync/CRUD, contact names, local event subscriptions)
 
 A local MCP (Model Context Protocol) server that lets an AI agent **search and
 read** your own WhatsApp message history, manage your WhatsApp **Lists**
-(chat lists/labels), and save contact names. Application code never sends
-messages, deletes, edits, reacts to, or marks messages read. The only outbound
-writes are WhatsApp List metadata, chat-to-list membership, and contact names,
-which are kept in sync with your phone.
+(chat lists/labels), and save contact names. Local services can also subscribe
+over the daemon Unix socket to read-only list/contact/group/message events with
+durable cursor catch-up after downtime. Application code never sends messages,
+deletes, edits, reacts to, marks messages read, or sends read receipts. The
+only outbound writes are WhatsApp List metadata, chat-to-list membership, and
+contact names, which are kept in sync with your phone.
 
 ## No-send guarantee
 
@@ -18,8 +20,10 @@ restriction:
   `sock.resyncAppState(...)`, writes List metadata/membership through
   `sock.appPatch(...)` (only `label_edit` patches) and
   `sock.addChatLabel`/`sock.removeChatLabel` (`label_jid` associations), and
-  saves contact names through `sock.addOrEditContact` (contact app-state). See
-  [`src/daemon/whatsapp.ts`](src/daemon/whatsapp.ts).
+  saves contact names through `sock.addOrEditContact` (contact app-state).
+  Group metadata is read through Baileys group events and read-only
+  `groupMetadata` / `groupFetchAllParticipating` queries; no group mutation
+  method is called. See [`src/daemon/whatsapp.ts`](src/daemon/whatsapp.ts).
 - There is no call to `sock.sendMessage`, `sendPresenceUpdate`,
   `readMessages`/receipts, reactions, message edits, message deletes, message
   labels (`label_message`), group mutations, or any other outbound message or
@@ -29,26 +33,35 @@ restriction:
   for incoming messages and an `unavailable` presence update on connect
   (`markOnlineOnConnect` is disabled). Those are not message sends or read
   receipts; no `readMessages` call is made, so chats are not marked read.
-- The MCP server exposes five **read-only** message/status tools
-  (`list_chats`, `get_messages`, `search_messages`, `link_status`, `sync_now`)
-  that only read from the local SQLite database or report connection status,
-  six **Lists** tools (`list_lists`, `create_list`, `update_list`,
-  `delete_list`, `add_chat_to_list`, `remove_chat_from_list`) that write only
-  WhatsApp List/label metadata and chat membership, and `save_contact` that
-  writes only WhatsApp contact app-state. See
+- The MCP server exposes eleven **read-only** tools (`list_chats`,
+  `get_messages`, `search_messages`, `get_message`, `poll_events`,
+  `list_contacts`, `get_contact`, `list_groups`, `get_group`, `link_status`,
+  `sync_now`) that only read the local SQLite mirror, group metadata, or
+  report connection status; six **Lists** tools (`list_lists`, `create_list`,
+  `update_list`, `delete_list`, `add_chat_to_list`, `remove_chat_from_list`)
+  that write only WhatsApp List/label metadata and chat membership; and
+  `save_contact` that writes only WhatsApp contact app-state. See
   [`src/mcp/index.ts`](src/mcp/index.ts).
 - The local IPC protocol between the MCP shim and the daemon
   ([`src/common/ipcProtocol.ts`](src/common/ipcProtocol.ts) and
   [`src/daemon/ipcServer.ts`](src/daemon/ipcServer.ts)) is a closed allow-list
-  of those same twelve methods (five read-only + six Lists + one contact-name
-  method); the server rejects any other method name outright.
+  of nineteen methods (eleven read methods + six Lists writes + one
+  contact-name write + `subscribe`). `subscribe`, `poll_events`, `get_message`
+  and the contact/group reads deliver local data only; none marks messages
+  read. Read-only app tokens can only reach read methods and their scoped
+  topics. See [Local event subscriptions](#local-event-subscriptions-read-only).
+- Message event delivery (`messages.upsert` / `messaging-history.set`) only
+  reads the already-decrypted Baileys message object and stores a preview /
+  structured fallback locally. Subscribing, replaying, polling, or fetching a
+  stored message by id never calls `readMessages`, sends a receipt, updates
+  presence, or downloads media automatically.
 
 Because the capability doesn't exist in the code at all, no prompt, tool
 description, or malicious MCP client input can make this server send a
 WhatsApp message. You can verify this yourself at any time:
 
 ```bash
-grep -rniE "sendMessage|sendReaction|deleteMessage|chatModify|groupAdd|relayMessage|label_message|removeContact" src/
+grep -rniE "sendMessage|sendReaction|deleteMessage|readMessages|sendReceipt|sendPresenceUpdate|chatModify|groupAdd|groupParticipantsUpdate|relayMessage|label_message|removeContact" src/
 ```
 
 This should only ever match comments describing the invariant, never a
@@ -59,9 +72,13 @@ messages).
 
 ## Network access and logging
 
-- The daemon talks to WhatsApp servers over a TLS WebSocket and fetches media
-  only when WhatsApp serves it. It does not run a listening TCP port in the
-  default Unix-socket mode.
+- The daemon talks to WhatsApp servers over a TLS WebSocket. It does not
+  download message media binaries (subscriptions carry parsed metadata/captions
+  only) and does not run a listening TCP port in the default Unix-socket mode.
+- Group metadata is fetched read-only from WhatsApp shortly after connecting
+  (`groupFetchAllParticipating`), on `get_group` for an unknown group, and on
+  group participant/update events; group titles/descriptions/participants are
+  mirrored locally.
 - On startup and reconnect, `fetchLatestBaileysVersion()` makes one
   unauthenticated HTTPS `GET` to
   `https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/src/Defaults/baileys-version.json`
@@ -75,9 +92,9 @@ messages).
   protocol nodes (registration keys, QR codes, JIDs, message keys, and error
   payloads) to logs. The pairing QR is written only to `data/latest-qr.png`
   (mode `0600`) and is not printed to the terminal or journal. Application
-  logs contain connection status and counts only (including aggregate list
-  counts like `listsKnown`/`listChatLinks`; never list names, chat ids, or
-  contact names).
+  logs contain connection status and counts only (including aggregate counts
+  like `listsKnown`/`listChatLinks`/`groupsKnown`; never list names, chat ids,
+  contact names, group subjects, or message content).
 
 ## Architecture
 
@@ -86,11 +103,12 @@ messages, but MCP clients spawn the MCP server on demand over stdio. So this
 project is split into two processes:
 
 - **Daemon** (`src/daemon`) — a long-running resident process that holds the
-  Baileys WebSocket connection, writes incoming messages and synced Lists to a
-  local SQLite database, and exposes an RPC API over IPC (Unix domain socket or
-  TCP, see below), guarded by a random per-install token
-  (`data/daemon.token`, mode `0600`). Message RPCs are read-only; the only
-  write RPCs manage WhatsApp Lists and save contact names.
+  Baileys WebSocket connection, writes incoming messages, synced Lists,
+  contacts, and group metadata to a local SQLite database, and exposes an RPC +
+  read-only subscription API over IPC (Unix domain socket or TCP, see below),
+  guarded by a random per-install token (`data/daemon.token`, mode `0600`) or
+  read-only scoped app tokens. Message/contact/group/event RPCs are read-only;
+  the only write RPCs manage WhatsApp Lists and save contact names.
 - **MCP shim** (`src/mcp`) — a thin stdio MCP server. Each tool call connects
   to the daemon over IPC, issues one RPC call, and returns the result. In the
   default same-container setup the shim auto-starts the daemon
@@ -98,10 +116,10 @@ project is split into two processes:
   socket to come up.
 
 ```
-MCP client (Claude, etc.) --stdio--> mcp shim --ipc + token--> daemon --websocket--> WhatsApp
-                                                                   |
-                                                                   v
-                                                           SQLite (data/messages.db)
+MCP client (Claude, etc.) --stdio--> mcp shim --ipc + master token--> daemon --websocket--> WhatsApp
+                                                                         ^  |
+local services --Unix socket + read-only app token (subscribe/poll/RPC)---+  v
+                                                                       SQLite (data/messages.db)
 ```
 
 ### IPC transport modes
@@ -289,13 +307,187 @@ Notes:
   on the host bind mount (`./data/latest-qr.png`). The QR is refreshed while
   pairing is pending and is never written to container logs.
 
+## Local event subscriptions (read-only)
+
+Local services on the same machine can receive read-only state changes and
+message events from the daemon over its existing Unix domain socket. No
+webhook, broker, HTTP server, WebSocket, or second WhatsApp connection is
+involved.
+
+### Topics
+
+| Topic | What it delivers | Required scope |
+| --- | --- | --- |
+| `lists` | Any list created/updated/deleted or membership changed | `lists:read` |
+| `list:{listId}` | Changes for one WhatsApp List | `lists:read` |
+| `contacts` | Any contact name/alias change | `contacts:read` |
+| `contact:{jid}` | One contact (either `@lid` or `@s.whatsapp.net`; aliases resolve to the same entity) | `contacts:read` |
+| `groups` | Any group metadata/participant change | `groups:read` |
+| `group:{groupId}` | One group's subject, description, owner, participants/admins, settings | `groups:read` |
+| `group:{groupId}:messages` | Read-only message events for one group | `messages:read` |
+| `contact:{jid}:messages` | Read-only message events for one DM (alias-aware) | `messages:read` |
+
+Subscribe/poll requests are rejected for unknown topics or topics outside an
+app token's scopes/topic allow-list.
+
+### Unix-socket subscribe protocol
+
+Connect to `data/daemon.sock` (mode `0600`) and send newline-delimited JSON.
+Regular RPC calls remain one request / one response. A connection that sends
+`subscribe` becomes a long-lived event stream:
+
+```json
+{"id":"sub-1","token":"<daemon token or read-only app token>","method":"subscribe","params":{"topics":["list:12","contact:1584...@lid","group:1203...@g.us","group:1203...@g.us:messages"],"since":412}}
+```
+
+The daemon first replies with the normal acknowledgement:
+
+```json
+{"id":"sub-1","ok":true,"result":{"subscribed":true,"topics":["list:12","contact:1584...@lid","group:1203...@g.us","group:1203...@g.us:messages"],"since":412}}
+```
+
+Then it sends frames as JSON lines:
+
+1. `{"type":"snapshot","topic":"list:12","data":{...}}` — one current snapshot for each state topic (`lists`, `list:*`, `contacts`, `contact:*`, `groups`, `group:*`). Message topics have no snapshot.
+2. `{"type":"event","seq":413,"kind":"message","eventType":"message.received","topics":["group:1203...@g.us:messages"],"ts":1790000000,"data":{...}}` — backlog events with `seq > since`, in global sequence order.
+3. `{"type":"caught_up","seq":512,"cursor":512}` — replay is complete; `cursor` is the handoff point to live events. `stateHistoryTruncated: true` is included if the cursor predates the retained entity `change_log` window (snapshots are still current; message history is not pruned).
+4. Live `event` frames from `seq > 512` until disconnect, plus occasional `{"type":"error","error":"..."}` frames.
+
+Omit `since` for snapshots + live events only. Send `since` from the last
+processed `seq` (or `caught_up.cursor`) to replay everything missed while the
+service was down. Delivery is **at-least-once**; dedupe by `seq` (or
+`messageId`) and preserve order. A slow consumer is disconnected with a
+`slow_consumer` error after 5000 buffered events; it reconnects with its last
+saved cursor and catches up from SQLite. There is no webhook or push into a
+disconnected service — the service pulls its backlog on reconnect.
+
+`poll_events` is the same read-only catch-up available as an MCP tool / RPC
+for clients that prefer polling instead of a long-lived stream:
+
+```json
+{"topics":["group:1203...@g.us:messages"],"since":412,"limit":100}
+```
+
+It returns `{events, nextCursor, latestSeq, hasMore, caughtUp,
+stateHistoryTruncated}`. Call again with `since: nextCursor` until
+`caughtUp` is true.
+
+### Read-only message events
+
+Message events are built from the already-decrypted Baileys message object
+locally. Plain text becomes the notification-style preview; non-plain-text or
+non-derivable content keeps a structured fallback:
+
+```json
+{
+  "seq": 513,
+  "kind": "message",
+  "eventType": "message.received",
+  "topics": ["group:1203...@g.us:messages"],
+  "ts": 1790000000,
+  "data": {
+    "messageId": "ABCD...",
+    "chatId": "1203...@g.us",
+    "chatName": "Some group",
+    "sender": "9198...@s.whatsapp.net",
+    "senderName": "Someone",
+    "fromMe": false,
+    "timestamp": 1790000000,
+    "kind": "image",
+    "preview": "Placement drive tomorrow at 10am",
+    "content": {"caption": "Placement drive tomorrow at 10am", "mimetype": "image/jpeg", "hasMedia": true},
+    "localSeq": 513
+  }
+}
+```
+
+- Plain text: `kind: "text"` and `preview` contains the full text (`content` is
+  `null` unless the message has reply/mention/edited/ephemeral metadata).
+- Media: kinds `image`, `video`, `gif`, `document`, `audio`, `sticker`; preview
+  is the caption when present, otherwise a label such as `[image]` or
+  `[document: file.pdf]`; `content` holds caption, filename, mimetype, size,
+  dimensions/duration, etc. Media binaries are never downloaded automatically.
+- Other structured kinds: `poll`, `poll_update`, `location` (including live
+  location), `contact`/contacts array, `reaction`, `revoked`, `rich_text`, and
+  `unsupported` (sanitized structured fields for unknown future message
+  types). Reply/quote context is included when present.
+- For full stored content by id, call `get_message` / `get_message` RPC.
+- **Never** does parsing, delivery, replay, polling, or `get_message` call
+  `readMessages`, send a receipt, mark a chat read, update presence, or send
+  anything to WhatsApp.
+
+### Downtime and guarantees
+
+- **Subscriber service down, daemon running:** messages and state changes keep
+  being stored in SQLite with monotonically increasing global `seq` values.
+  On reconnect `subscribe`/`poll_events` replays everything after the saved
+  cursor from `messages.local_seq` (messages) and `change_log` (entity
+  changes).
+- **Daemon/host down:** on restart Baileys reconnects with the saved auth
+  session; WhatsApp delivers any pending offline messages/history to the
+  linked device and they are stored with new `seq` values. Subscribers then
+  catch up normally. **Honest limit:** WhatsApp does not guarantee unlimited
+  offline history, so messages it never delivers after a long daemon outage
+  cannot be recovered. While the daemon is running, message history is kept in
+  `messages` (not pruned by this feature), so subscriber downtime is covered
+  within local retention.
+- Entity `change_log` is bounded to `WHATSAPP_MCP_EVENT_LOG_LIMIT` rows
+  (default 20000, minimum 100) at startup and every 6 hours. Message events are
+  replayed from `messages.local_seq`, not from `change_log`, and are unaffected
+  by this pruning.
+- Cursors are global `seq` integers. A cursor larger than the daemon's latest
+  `seq` (e.g. after a database reset) is treated as a fresh subscriber:
+  snapshots + live, with `caught_up.cursor` reset to the current sequence.
+
+### Read-only app tokens and scopes
+
+The MCP shim uses the master token (`data/daemon.token`, full access). For
+other local services, create scoped read-only tokens; only their SHA-256 hash
+is stored in `app_tokens` and the raw token is printed once:
+
+```bash
+npm run build
+npm run app-token -- create --label notifications-service \
+  --scopes lists:read,contacts:read,groups:read,messages:read \
+  --topics 'lists,group:1203...@g.us:messages,contact:*:messages'
+npm run app-token -- list
+npm run app-token -- revoke --id 3
+```
+
+Scopes are `lists:read`, `contacts:read`, `groups:read`, and `messages:read`.
+`--topics` is optional; when present it is an allow-list of exact topics or
+`*` glob patterns (for example `group:*`, `list:12`, `group:*:messages`). App
+tokens can call only read RPCs covered by their scopes and can never call List
+writes, `save_contact`, `sync_now`, or `link_status`. Revoking a token takes
+effect immediately for new requests/streams (existing streams continue until
+they disconnect).
+
+### Limits and safety
+
+- Messages are stored/parsed locally at ingest; no WhatsApp read call is made.
+- `list_groups` is served from the local `groups` mirror. It is populated
+  from group events, shortly after connect via `groupFetchAllParticipating`,
+  and on demand by `get_group` for an unknown group (which performs one
+  read-only `groupMetadata` query when connected).
+- No media binary download endpoint is exposed. Structured `content` includes
+  metadata/captions only (`hasMedia: true`); media keys/URLs/binary
+  thumbnails are omitted.
+- A single socket connection that sends `subscribe` is dedicated to the
+  stream; send other RPCs on separate connections.
+
 ## Tools
 
 | Tool | Description |
 | --- | --- |
 | `list_chats` | List known chats (id, name, `kind`: `dm` / `group` / `newsletter`, group flag, last message time). Optional `kind` filter (`all`, `dm`, `group`, `newsletter`) and optional `listId` filter (chats in one WhatsApp List). |
-| `get_messages` | Get messages from one chat, newest first, with pagination / date range. |
+| `get_messages` | Get messages from one chat, newest first, with pagination / date range; includes `kind`, structured `content` fallback, and `localSeq`. |
 | `search_messages` | Full-text search across all stored messages, optionally filtered by chat and/or sender. |
+| `get_message` | Get one stored message by id, including `kind` and structured `content` fallback for non-text messages. |
+| `poll_events` | Cursor catch-up for subscription topics (`topics`, `since`, optional `limit`); returns events + `nextCursor` / `caughtUp`. |
+| `list_contacts` | List mirrored contacts with resolved name and linked LID/phone identifiers. |
+| `get_contact` | Resolve one contact by any linked `@lid` or `@s.whatsapp.net` JID. |
+| `list_groups` | List locally mirrored group metadata (subject, description, participants/admins, settings). |
+| `get_group` | Get one group's metadata (cached; read-only fetch if unknown and connected). |
 | `link_status` | Report whether the daemon is paired/connected, and whether a QR pairing is pending. |
 | `sync_now` | Flush/checkpoint the local database and report current chat/message counts. |
 | `list_lists` | List mirrored WhatsApp Lists with id, name, color, type, order index, active/immutable flags, and chat count. |
@@ -306,10 +498,13 @@ Notes:
 | `remove_chat_from_list` | Remove a chat from a user-created List. |
 | `save_contact` | Save/rename a 1:1 contact via contact app-state (phone-number JID keyed, with `lidJid` link and `saveOnPrimaryAddressbook`), syncing the name to WhatsApp and the phone address book. |
 
-The five message/status tools are read-only. The six Lists tools write only
-List/label metadata and chat membership, and `save_contact` writes only
-contact-name metadata; none of the tools can send, edit, delete, react to, or
-mark read a WhatsApp message.
+The eleven message/status/contact/group/event tools are read-only. The six
+Lists tools write only List/label metadata and chat membership, and
+`save_contact` writes only contact-name metadata; none of the tools can send,
+edit, delete, react to, mark read, or send read receipts for a WhatsApp
+message. The long-lived `subscribe` subscription is a raw daemon Unix-socket
+stream (not an MCP tool); `poll_events` is the MCP-accessible catch-up/polling
+equivalent. See [Local event subscriptions](#local-event-subscriptions-read-only).
 
 See [`src/mcp/index.ts`](src/mcp/index.ts) and
 [`src/common/ipcProtocol.ts`](src/common/ipcProtocol.ts).
@@ -365,23 +560,50 @@ and periodically.
   Lists and writing message labels would violate the no-message-write
   invariant.
 - Baileys is pinned to exact version `6.7.24`. Its `labels.edit` payload drops
-  `type`, `orderIndex`, `isActive`, and `isImmutable`; a small idempotent
-  postinstall script (`scripts/patch-baileys.mjs`) adds those fields so synced
-  Lists are represented accurately. Update the script if Baileys is ever
-  upgraded.
+  `type`, `orderIndex`, `isActive`, and `isImmutable`; an idempotent postinstall
+  script (`scripts/patch-baileys.mjs`) adds those fields so synced Lists are
+  represented accurately. The same script catches a rejected `retryMutex`
+  promise in Baileys' `messages-recv.js` (a transient retry-request failure
+  previously crashed the daemon as an unhandled rejection and restarted the
+  WhatsApp session). The catch only logs at debug level; it adds no protocol
+  capability. Update the script if Baileys is ever upgraded.
 
 ## Data storage
 
 Messages are stored in `data/messages.db` (SQLite, with an FTS5 index for
-search), alongside the mirrored `lists` and `list_chats` tables and the
-`contacts`/`contact_aliases` tables. `save_contact` keys WhatsApp contact
+search), alongside the mirrored `lists`/`list_chats`, `contacts`/`contact_aliases`,
+and `groups` metadata tables. `messages` also carries `local_seq` (global
+monotonic sequence used for replay), `kind`, and `content_json` (structured
+non-text fallback). `change_log` stores durable state-entity events with the
+same global sequence; `meta` stores the sequence counter and state-log floor;
+`app_tokens` stores SHA-256 hashes plus scopes/topic allow-lists for read-only
+service tokens (never raw tokens). `save_contact` keys WhatsApp contact
 app-state by the phone-number JID (raw `@lid` contact writes do not take
 effect in Baileys 6.7.24) and carries `lidJid` plus
 `saveOnPrimaryAddressbook: true`. The daemon creates `data/` owner-only and
 runs with umask `077`, so stored credentials, the database, logs, and QR images
 are mode `0600`. `data/`, `node_modules/`, and `dist/` are all gitignored —
-nothing under `data/` (session credentials, message history, auth token) is
-ever committed.
+nothing under `data/` (session credentials, message history, auth token,
+app-token hashes) is ever committed.
+
+`WHATSAPP_MCP_DATA_DIR` optionally overrides the data directory (used by
+`scripts/smoke-test.mjs` to test against a temporary database; defaults to
+`<repo>/data`).
+
+## Tests
+
+```bash
+npm run typecheck
+npm run build
+npm run test:smoke
+```
+
+`test:smoke` runs entirely against a temporary data directory and a fake
+WhatsApp client: structured parser cases, snapshot + live subscription frames,
+disconnect/reconnect catch-up in global sequence order, alias-aware DM
+backlog, `poll_events` pagination, `get_message`, contact/group reads, app-token
+scope/topic enforcement, revocation, and state-log truncation signalling. It
+never touches `data/messages.db` or WhatsApp.
 
 ## Why no send capability
 

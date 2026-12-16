@@ -7,7 +7,12 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(here, "..", "..");
 
-export const DATA_DIR = path.join(REPO_ROOT, "data");
+// Optional override for isolated tests / custom deployments. Defaults to
+// <repo>/data, so existing behavior is unchanged when the env var is unset.
+const DATA_DIR_OVERRIDE = process.env.WHATSAPP_MCP_DATA_DIR;
+export const DATA_DIR = DATA_DIR_OVERRIDE
+  ? path.resolve(DATA_DIR_OVERRIDE)
+  : path.join(REPO_ROOT, "data");
 export const AUTH_DIR = path.join(DATA_DIR, "auth");
 export const DB_PATH = path.join(DATA_DIR, "messages.db");
 export const SOCKET_PATH = path.join(DATA_DIR, "daemon.sock");

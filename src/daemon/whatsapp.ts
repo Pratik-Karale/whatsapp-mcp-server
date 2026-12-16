@@ -29,8 +29,8 @@ import {
   type WAMessage,
   type Chat,
   type Contact,
+  type GroupMetadata,
   type WAPatchCreate,
-  normalizeMessageContent,
 } from "baileys";
 import { Boom } from "@hapi/boom";
 import QRCode from "qrcode";
@@ -38,16 +38,19 @@ import pino from "pino";
 import { AUTH_DIR, DATA_DIR } from "../common/paths.js";
 import {
   applyContact,
+  applyGroupMetadata,
   applyLabelAssociation,
   applyLabelEdit,
   chatExists,
   contactStats,
+  getGroup as getStoredGroup,
   getLidAlias,
   getListById,
   getPhoneAlias,
   insertMessage,
   isChatInList,
   listContactNames,
+  listGroups as listStoredGroups,
   listStats,
   nextListId,
   nextListOrderIndex,
@@ -57,9 +60,12 @@ import {
 import {
   LIST_TYPE_CUSTOM,
   type ChatListSummary,
+  type GroupParticipantSummary,
+  type GroupSummary,
   type LinkStatus,
   type SavedContact,
 } from "../common/ipcProtocol.js";
+import { parseMessage } from "./messageParser.js";
 
 // Baileys' history-sync Conversation carries newer display-name and
 // LID/phone-number alias fields that its 6.7.x Contact mapping drops from
@@ -88,6 +94,8 @@ export class WhatsAppClient {
   private refreshTimer: NodeJS.Timeout | null = null;
   private firstRefreshTimer: NodeJS.Timeout | null = null;
   private refreshInFlight: Promise<void> | null = null;
+  private groupSyncInFlight: Promise<void> | null = null;
+  private groupRefreshTimers = new Map<string, NodeJS.Timeout>();
 
   async start(): Promise<void> {
     if (this.starting) return;
@@ -114,13 +122,20 @@ export class WhatsAppClient {
     }
   }
 
+  private clearGroupRefreshTimers(): void {
+    for (const timer of this.groupRefreshTimers.values()) clearTimeout(timer);
+    this.groupRefreshTimers.clear();
+  }
+
   private startRefreshLoop(sock: WASocket): void {
     this.clearRefreshTimers();
     // Let Baileys finish its own initial history/offline sync first, then do
     // a full pull of contacts + Lists app-state.
     this.firstRefreshTimer = setTimeout(() => {
       this.firstRefreshTimer = null;
-      void this.refreshAppState(sock, ["critical_unblock_low", "regular"], true, "connect");
+      void this.refreshAppState(sock, ["critical_unblock_low", "regular"], true, "connect").then(
+        () => this.syncAllGroups(sock)
+      );
     }, 2000);
     this.firstRefreshTimer.unref?.();
 
@@ -230,6 +245,7 @@ export class WhatsAppClient {
         this.startRefreshLoop(sock);
       } else if (connection === "close") {
         this.clearRefreshTimers();
+        this.clearGroupRefreshTimers();
         this.state = "close";
         const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
         const loggedOut = statusCode === DisconnectReason.loggedOut;
@@ -326,6 +342,28 @@ export class WhatsAppClient {
       logger.info(contactStats(), "Received phone-number/LID mapping");
     });
 
+    // Group metadata mirror (read-only): Baileys group events + on-demand /
+    // connect-time groupMetadata pulls. No group mutations are performed.
+    sock.ev.on("groups.upsert", (groups) => {
+      for (const g of groups) this.storeGroupMetadata(g);
+    });
+
+    sock.ev.on("groups.update", (updates) => {
+      for (const update of updates) {
+        if (!update?.id) continue;
+        const existing = getStoredGroup(update.id);
+        if (Array.isArray(update.participants) || existing) {
+          this.storeGroupMetadata(update);
+        } else {
+          this.scheduleGroupRefresh(update.id);
+        }
+      }
+    });
+
+    sock.ev.on("group-participants.update", (event) => {
+      if (event?.id) this.scheduleGroupRefresh(event.id);
+    });
+
     sock.ev.on("messages.upsert", ({ messages }) => {
       for (const m of messages) this.storeMessage(m);
     });
@@ -388,24 +426,19 @@ export class WhatsAppClient {
 
   private storeMessage(m: WAMessage): void {
     if (!m.key?.remoteJid || !m.key?.id) return;
-    // protocolMessage covers Baileys-internal signaling (history-sync
-    // notifications, app-state key shares, etc.) addressed to our own JID.
-    // It is never user-visible chat content, so storing it only pollutes
-    // the message store with empty-text, fromMe entries at connect time.
-    if (m.message?.protocolMessage) return;
+    // Parsed locally from the already-decrypted message object: plain text
+    // becomes the preview; non-text / non-derivable content keeps a
+    // structured fallback. Non-user protocol plumbing is skipped.
+    const parsed = parseMessage(m);
+    if (!parsed) {
+      logger.debug({ keys: Object.keys(m.message ?? {}), stub: m.messageStubType }, "skipping non-content message");
+      return;
+    }
     const chatId = m.key.remoteJid;
-    // Reactions carry no readable content and would show up as blank rows.
-    if (m.message?.reactionMessage) return;
     // pushName is the sender's own display name; the only name source for
     // many @lid contacts. Skip our own pushName for fromMe messages.
     if (m.pushName && !m.key.fromMe) {
       this.setName(m.key.participant ?? m.participant ?? chatId, m.pushName);
-    }
-    const text = extractText(m);
-    // Group-system events and other contentless stubs would be blank rows.
-    if (text === null) {
-      logger.debug({ keys: Object.keys(m.message ?? {}), stub: m.messageStubType }, "skipping contentless message");
-      return;
     }
     const timestamp = toUnixSeconds(m.messageTimestamp);
     const isGroup = chatId.endsWith("@g.us");
@@ -434,8 +467,156 @@ export class WhatsAppClient {
       senderName,
       fromMe: !!m.key.fromMe,
       timestamp,
-      text,
+      text: parsed.preview,
+      kind: parsed.kind,
+      content: parsed.content,
     });
+  }
+
+  // --- Group metadata (read-only mirror) --------------------------------
+
+  private mapGroupMetadata(
+    meta: Partial<GroupMetadata>,
+    existing: GroupSummary | null
+  ): GroupSummary {
+    const id =
+      typeof meta.id === "string" && meta.id ? meta.id : existing?.id ?? "";
+    if (!id) throw new Error("group metadata is missing id");
+
+    let participants: GroupParticipantSummary[];
+    if (Array.isArray(meta.participants)) {
+      participants = meta.participants
+        .map((p): GroupParticipantSummary | null => {
+          const raw = p as unknown as {
+            id?: string | null;
+            jid?: string | null;
+            lid?: string | null;
+            admin?: string | null;
+            isAdmin?: boolean | null;
+            isSuperAdmin?: boolean | null;
+          };
+          const rawId = typeof raw.id === "string" && raw.id ? raw.id : null;
+          const jid =
+            (typeof raw.jid === "string" && raw.jid ? raw.jid : null) ??
+            (rawId?.endsWith("@s.whatsapp.net") ? rawId : null);
+          const lid =
+            (typeof raw.lid === "string" && raw.lid ? raw.lid : null) ??
+            (rawId?.endsWith("@lid") ? rawId : null);
+          const participantId = rawId ?? jid ?? lid;
+          if (!participantId) return null;
+          const admin =
+            raw.admin === "admin" || raw.admin === "superadmin" ? raw.admin : null;
+          return {
+            id: participantId,
+            jid,
+            lid,
+            admin,
+            isAdmin: !!raw.isAdmin || admin !== null,
+            isSuperAdmin: !!raw.isSuperAdmin || admin === "superadmin",
+          };
+        })
+        .filter((p): p is GroupParticipantSummary => p !== null);
+    } else {
+      participants = existing?.participants ?? [];
+    }
+
+    const str = (value: unknown, fallback: string | null): string | null =>
+      typeof value === "string" ? value : fallback;
+    const nullableNum = (value: unknown, fallback: number | null): number | null =>
+      typeof value === "number" && Number.isFinite(value) ? value : fallback;
+    const nullableBool = (value: unknown, fallback: boolean | null): boolean | null =>
+      typeof value === "boolean" ? value : fallback;
+    const m = meta as Record<string, unknown>;
+
+    return {
+      id,
+      subject: str(m.subject, existing?.subject ?? null),
+      participants,
+      desc: str(m.desc, existing?.desc ?? null),
+      owner: str(m.owner, existing?.owner ?? null),
+      ownerJid: str(m.ownerJid, existing?.ownerJid ?? null),
+      creation: nullableNum(m.creation, existing?.creation ?? null),
+      subjectTime: nullableNum(m.subjectTime, existing?.subjectTime ?? null),
+      restrict: nullableBool(m.restrict, existing?.restrict ?? null),
+      announce: nullableBool(m.announce, existing?.announce ?? null),
+      linkedParent: str(m.linkedParent, existing?.linkedParent ?? null),
+      isCommunity: typeof m.isCommunity === "boolean" ? m.isCommunity : !!existing?.isCommunity,
+      isCommunityAnnounce:
+        typeof m.isCommunityAnnounce === "boolean"
+          ? m.isCommunityAnnounce
+          : !!existing?.isCommunityAnnounce,
+      size:
+        typeof m.size === "number" && Number.isFinite(m.size)
+          ? m.size
+          : existing?.size ?? participants.length,
+      addressingMode: str(m.addressingMode, existing?.addressingMode ?? null),
+      updatedAt: Date.now(),
+    };
+  }
+
+  private storeGroupMetadata(meta: Partial<GroupMetadata>): void {
+    try {
+      if (!meta?.id) return;
+      const existing = getStoredGroup(meta.id);
+      applyGroupMetadata(this.mapGroupMetadata(meta, existing));
+    } catch (err) {
+      logger.debug({ err: err instanceof Error ? err.message : "invalid group metadata" }, "Ignoring group metadata update");
+    }
+  }
+
+  private scheduleGroupRefresh(groupId: string): void {
+    if (!groupId || this.groupRefreshTimers.has(groupId)) return;
+    const timer = setTimeout(() => {
+      this.groupRefreshTimers.delete(groupId);
+      const sock = this.sock;
+      if (!sock || this.state !== "open") return;
+      void sock
+        .groupMetadata(groupId)
+        .then((meta) => this.storeGroupMetadata(meta))
+        .catch(() => logger.debug("Group metadata refresh failed"));
+    }, 150);
+    timer.unref?.();
+    this.groupRefreshTimers.set(groupId, timer);
+  }
+
+  private async syncAllGroups(sock: WASocket): Promise<void> {
+    if (this.groupSyncInFlight) return this.groupSyncInFlight;
+    this.groupSyncInFlight = this.fetchAllGroupMetadata(sock).finally(() => {
+      this.groupSyncInFlight = null;
+    });
+    return this.groupSyncInFlight;
+  }
+
+  private async fetchAllGroupMetadata(sock: WASocket): Promise<void> {
+    try {
+      if (this.sock !== sock || this.state !== "open") return;
+      const all = await sock.groupFetchAllParticipating();
+      for (const meta of Object.values(all)) this.storeGroupMetadata(meta);
+      logger.info({ groupsKnown: listStoredGroups().length }, "Synced group metadata");
+    } catch {
+      logger.warn("Group metadata sync failed");
+    }
+  }
+
+  /** Cached group metadata; fetches once (read-only) if unknown and connected. */
+  async getGroup(groupId: string): Promise<GroupSummary | null> {
+    if (!groupId) return null;
+    const existing = getStoredGroup(groupId);
+    if (existing) return existing;
+    const sock = this.sock;
+    if (!sock || this.state !== "open") return null;
+    try {
+      const meta = await sock.groupMetadata(groupId);
+      this.storeGroupMetadata(meta);
+    } catch {
+      logger.debug("Group metadata fetch failed");
+    }
+    return getStoredGroup(groupId);
+  }
+
+  /** Return the locally mirrored group metadata (no network round-trip). */
+  listGroups(): GroupSummary[] {
+    return listStoredGroups();
   }
 
   private requireOpenSocket(): WASocket {
@@ -779,34 +960,4 @@ function toUnixSeconds(ts: unknown): number {
     return (ts as any).toNumber();
   }
   return Math.floor(Date.now() / 1000);
-}
-
-function extractText(m: WAMessage): string | null {
-  // Unwraps ephemeral / view-once / edited / document-with-caption wrappers.
-  const msg = normalizeMessageContent(m.message);
-  if (!msg) return null;
-  const text =
-    msg.conversation ||
-    msg.extendedTextMessage?.text ||
-    msg.imageMessage?.caption ||
-    msg.videoMessage?.caption ||
-    msg.documentMessage?.caption ||
-    msg.buttonsResponseMessage?.selectedDisplayText ||
-    msg.listResponseMessage?.title ||
-    msg.templateButtonReplyMessage?.selectedDisplayText ||
-    null;
-  if (text) return text;
-
-  // No text: label the media so the row isn't an unexplained blank.
-  const label =
-    msg.imageMessage ? "image"
-    : msg.videoMessage ? (msg.videoMessage.gifPlayback ? "gif" : "video")
-    : msg.audioMessage ? (msg.audioMessage.ptt ? "voice message" : "audio")
-    : msg.stickerMessage ? "sticker"
-    : msg.documentMessage ? `document${msg.documentMessage.fileName ? ": " + msg.documentMessage.fileName : ""}`
-    : msg.contactMessage || msg.contactsArrayMessage ? "contact"
-    : msg.locationMessage || msg.liveLocationMessage ? "location"
-    : msg.pollCreationMessage || msg.pollCreationMessageV2 || msg.pollCreationMessageV3 ? `poll: ${(msg.pollCreationMessage ?? msg.pollCreationMessageV2 ?? msg.pollCreationMessageV3)?.name ?? ""}`
-    : null;
-  return label ? `[${label}]` : null;
 }

@@ -7,10 +7,12 @@
  * `*_list` / `*_chat_*_list` methods write only WhatsApp Lists (label
  * app-state: list name/color and chat membership), and `save_contact` writes
  * only a WhatsApp contact name (contact app-state) so they stay in sync with
- * the phone. There is intentionally no method, parameter, or code path
- * anywhere in this protocol that can send, edit, delete, react to, or
- * otherwise write a WhatsApp message. Do not add one. See README.md
- * "No-send guarantee".
+ * the phone. Group/contact reads, event catch-up (`poll_events`), and the
+ * long-lived read-only event stream (`subscribe`) never mutate WhatsApp state
+ * or mark messages read. There is intentionally no method, parameter, or code
+ * path anywhere in this protocol that can send, edit, read-receipt, delete,
+ * react to, or otherwise write a WhatsApp message. Do not add one. See
+ * README.md "No-send guarantee".
  */
 
 export type IpcMethod =
@@ -25,7 +27,14 @@ export type IpcMethod =
   | "delete_list"
   | "add_chat_to_list"
   | "remove_chat_from_list"
-  | "save_contact";
+  | "save_contact"
+  | "list_contacts"
+  | "get_contact"
+  | "list_groups"
+  | "get_group"
+  | "get_message"
+  | "poll_events"
+  | "subscribe";
 
 export interface IpcRequest {
   id: string;
@@ -59,6 +68,79 @@ export interface ChatSummary {
 }
 
 export type ListAssociationType = "label_jid" | "label_message";
+
+export type EventKind = "list" | "contact" | "group" | "message";
+
+/** A durable or live event delivered to local subscription clients. */
+export interface EventRecord {
+  seq: number;
+  kind: EventKind;
+  eventType: string;
+  topics: string[];
+  ts: number;
+  data: unknown;
+}
+
+export interface ContactSummary {
+  jid: string;
+  name: string | null;
+  phoneJid: string | null;
+  lidJid: string | null;
+  jids: string[];
+}
+
+export interface GroupParticipantSummary {
+  id: string;
+  jid: string | null;
+  lid: string | null;
+  admin: string | null;
+  isAdmin: boolean;
+  isSuperAdmin: boolean;
+}
+
+export interface GroupSummary {
+  id: string;
+  subject: string | null;
+  participants: GroupParticipantSummary[];
+  desc: string | null;
+  owner: string | null;
+  ownerJid: string | null;
+  creation: number | null;
+  subjectTime: number | null;
+  restrict: boolean | null;
+  announce: boolean | null;
+  linkedParent: string | null;
+  isCommunity: boolean;
+  isCommunityAnnounce: boolean;
+  size: number;
+  addressingMode: string | null;
+  updatedAt: number;
+}
+
+export interface SubscriptionFrame {
+  type: "snapshot" | "event" | "caught_up" | "error";
+  topic?: string;
+  data?: unknown;
+  seq?: number;
+  cursor?: number;
+  kind?: EventKind;
+  eventType?: string;
+  topics?: string[];
+  ts?: number;
+  /** True when state-history events older than the retained change_log window were skipped (snapshot is still current). */
+  stateHistoryTruncated?: boolean;
+  error?: string;
+  message?: string;
+}
+
+export interface PollEventsResult {
+  events: EventRecord[];
+  nextCursor: number;
+  latestSeq: number;
+  hasMore: boolean;
+  caughtUp: boolean;
+  stateHistoryTruncated: boolean;
+}
 
 /**
  * WhatsApp stores personal chat Lists (Unread, Groups, Favorites and custom
@@ -99,6 +181,9 @@ export interface StoredMessage {
   fromMe: boolean;
   timestamp: number;
   text: string | null;
+  kind?: string | null;
+  content?: unknown;
+  localSeq?: number | null;
 }
 
 export interface LinkStatus {
