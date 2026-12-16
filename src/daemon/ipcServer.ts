@@ -42,7 +42,11 @@ type Handler = (params: Record<string, unknown>) => unknown;
 
 function buildHandlers(wa: WhatsAppClient): Record<IpcMethod, Handler> {
   return {
-    list_chats: (params) => listChats(typeof params.limit === "number" ? params.limit : undefined),
+    list_chats: (params) =>
+      listChats(
+        typeof params.limit === "number" ? params.limit : undefined,
+        typeof params.kind === "string" ? params.kind : "all"
+      ),
 
     get_messages: (params) => {
       const chatId = params.chatId;

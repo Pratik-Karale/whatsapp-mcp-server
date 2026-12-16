@@ -41,7 +41,7 @@ function registerTools(server: McpServer): void {
     "list_chats",
     {
       description:
-        "List known WhatsApp chats/conversations (id, name, whether it's a group, last message time). Read-only.",
+        "List known WhatsApp chats/conversations (id, name, kind: 'dm' | 'group' | 'newsletter', whether it's a group, last message time). Read-only.",
       inputSchema: {
         limit: z
           .number()
@@ -50,11 +50,17 @@ function registerTools(server: McpServer): void {
           .max(500)
           .optional()
           .describe("Max number of chats to return (default 200)."),
+        kind: z
+          .enum(["all", "dm", "group", "newsletter"])
+          .optional()
+          .describe(
+            "Filter chats by kind: 'dm' for 1:1 chats, 'group' for group chats, 'newsletter' for channels, or 'all' (default)."
+          ),
       },
     },
-    async ({ limit }) => {
+    async ({ limit, kind }) => {
       try {
-        const chats = await callDaemon("list_chats", { limit });
+        const chats = await callDaemon("list_chats", { limit, kind });
         return textResult(chats);
       } catch (err) {
         return errorResult(err);

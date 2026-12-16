@@ -29,8 +29,24 @@ import { Boom } from "@hapi/boom";
 import QRCode from "qrcode";
 import pino from "pino";
 import { AUTH_DIR, DATA_DIR } from "../common/paths.js";
-import { insertMessage, upsertChat, upsertContact } from "./db.js";
+import {
+  applyContact,
+  contactStats,
+  insertMessage,
+  listContactNames,
+  upsertChat,
+} from "./db.js";
 import type { LinkStatus } from "../common/ipcProtocol.js";
+
+// Baileys' history-sync Conversation carries newer display-name and
+// LID/phone-number alias fields that its 6.7.x Contact mapping drops from
+// the `contacts` array, but keeps on `chats`. Read them directly.
+type HistoryChat = Partial<Chat> & {
+  displayName?: string | null;
+  pnJid?: string | null;
+  lidJid?: string | null;
+};
+type ContactWithAliases = Partial<Contact> & { phoneNumber?: string | null };
 
 const logger = pino({ level: process.env.LOG_LEVEL ?? "info" });
 // Baileys logs at info/debug with full protocol nodes (registration keys,
@@ -50,8 +66,15 @@ export class WhatsAppClient {
   async start(): Promise<void> {
     if (this.starting) return;
     this.starting = true;
+    this.loadKnownContacts();
     fs.mkdirSync(AUTH_DIR, { recursive: true });
     await this.connect();
+  }
+
+  private loadKnownContacts(): void {
+    for (const { jid, name } of listContactNames()) {
+      this.contactNames.set(jid, name);
+    }
   }
 
   private async connect(): Promise<void> {
@@ -108,7 +131,7 @@ export class WhatsAppClient {
         // unnamed. Ask for it explicitly; it only reads app state.
         sock
           .resyncAppState(["critical_unblock_low"], true)
-          .then(() => logger.info("Resynced contacts app-state"))
+          .then(() => logger.info(contactStats(), "Resynced contacts app-state"))
           .catch((err) => logger.warn({ err }, "Contacts app-state resync failed"));
       } else if (connection === "close") {
         this.state = "close";
@@ -127,12 +150,19 @@ export class WhatsAppClient {
       }
     });
 
-    sock.ev.on("messaging-history.set", ({ chats, contacts, messages }) => {
+    sock.ev.on("messaging-history.set", ({ chats, contacts, messages, syncType, isLatest }) => {
       for (const c of contacts) this.rememberContact(c);
       for (const c of chats) this.storeChatMeta(c);
       for (const m of messages) this.storeMessage(m);
       logger.info(
-        { chats: chats.length, messages: messages.length },
+        {
+          syncType,
+          isLatest: !!isLatest,
+          chats: chats.length,
+          contacts: contacts.length,
+          messages: messages.length,
+          ...contactStats(),
+        },
         "Ingested history sync batch"
       );
     });
@@ -150,7 +180,17 @@ export class WhatsAppClient {
     });
 
     sock.ev.on("contacts.update", (contacts) => {
-      for (const c of contacts) this.rememberContact(c as Contact);
+      for (const c of contacts) this.rememberContact(c as ContactWithAliases);
+    });
+
+    // WhatsApp reports the LID <-> phone-number pairing for a chat when it
+    // learns/refreshes that mapping. Link both IDs and carry over whichever
+    // side already has a name.
+    sock.ev.on("chats.phoneNumberShare", ({ lid, jid }) => {
+      const existing =
+        this.contactNames.get(lid) ?? this.contactNames.get(jid) ?? null;
+      this.applyContactIds([lid, jid], existing);
+      logger.info(contactStats(), "Received phone-number/LID mapping");
     });
 
     sock.ev.on("messages.upsert", ({ messages }) => {
@@ -158,28 +198,56 @@ export class WhatsAppClient {
     });
   }
 
-  private rememberContact(c: Partial<Contact>): void {
-    const name = c.name ?? c.notify;
-    if (!name) return;
-    // A contact can be known under both its phone JID and its @lid; chats
-    // and senders may use either, so index both.
-    const extra = c as { lid?: string; phoneNumber?: string };
-    for (const jid of [c.id, extra.lid, extra.phoneNumber]) {
-      if (jid) this.setName(jid, name);
+  private applyContactIds(ids: string[], preferredName: string | null): void {
+    const cleanIds = ids.filter((jid) => typeof jid === "string" && jid.length > 0);
+    if (!cleanIds.length) return;
+    const applied = applyContact(cleanIds, preferredName);
+    if (applied.name) {
+      for (const jid of applied.jids) this.contactNames.set(jid, applied.name);
     }
   }
 
+  private rememberContact(c: ContactWithAliases): void {
+    // Baileys Contact has both `lid` and `jid` (phone-number JID). Accept
+    // `phoneNumber` too for compatibility with older payload shapes.
+    const ids = [c.id, c.lid, c.jid, c.phoneNumber].filter(
+      (jid): jid is string => typeof jid === "string" && jid.length > 0
+    );
+    if (!ids.length) return;
+    const name = firstNonEmpty(c.name, c.notify, c.verifiedName);
+    this.applyContactIds(ids, name);
+  }
+
   private setName(jid: string, name: string): void {
+    if (!jid || !name) return;
     if (this.contactNames.get(jid) === name) return;
-    this.contactNames.set(jid, name);
-    upsertContact(jid, name);
+    this.applyContactIds([jid], name);
   }
 
   private storeChatMeta(c: Partial<Chat>): void {
     if (!c.id) return;
+    const chat = c as HistoryChat;
+    // History-sync conversations carry displayName for DMs (where `name` is
+    // often empty) and pnJid/lidJid for identity linking. chats.upsert and
+    // chats.update keep these fields, so capture them here.
+    const aliasIds = [c.id, chat.lidJid, chat.pnJid].filter(
+      (jid): jid is string => typeof jid === "string" && jid.length > 0
+    );
+    const name = firstNonEmpty(chat.name, chat.displayName);
+
+    let resolvedName = name;
+    if (name || aliasIds.length > 1) {
+      const applied = applyContact(aliasIds.length ? aliasIds : [c.id], name);
+      if (applied.name) {
+        for (const jid of applied.jids) this.contactNames.set(jid, applied.name);
+      }
+      resolvedName = applied.name ?? name;
+    }
+    resolvedName = resolvedName ?? this.contactNames.get(c.id) ?? null;
+
     upsertChat({
       id: c.id,
-      name: c.name ?? this.contactNames.get(c.id) ?? null,
+      name: resolvedName,
       isGroup: c.id.endsWith("@g.us"),
       lastMessageTs: typeof c.conversationTimestamp === "number" ? c.conversationTimestamp : null,
     });
@@ -246,6 +314,13 @@ export class WhatsAppClient {
       selfJid: this.selfJid,
     };
   }
+}
+
+function firstNonEmpty(...values: Array<string | null | undefined>): string | null {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return null;
 }
 
 function toUnixSeconds(ts: unknown): number {

@@ -37,9 +37,12 @@ export interface IpcErrorResponse {
 
 export type IpcResponse = IpcSuccessResponse | IpcErrorResponse;
 
+export type ChatKind = "dm" | "group" | "newsletter";
+
 export interface ChatSummary {
   id: string;
   name: string | null;
+  kind: ChatKind;
   isGroup: boolean;
   lastMessageTimestamp: number | null;
 }

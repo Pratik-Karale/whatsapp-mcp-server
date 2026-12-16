@@ -275,7 +275,7 @@ Notes:
 
 | Tool | Description |
 | --- | --- |
-| `list_chats` | List known chats (id, name, group flag, last message time). |
+| `list_chats` | List known chats (id, name, `kind`: `dm` / `group` / `newsletter`, group flag, last message time). Optional `kind` filter (`all`, `dm`, `group`, `newsletter`) returns one category at a time. |
 | `get_messages` | Get messages from one chat, newest first, with pagination / date range. |
 | `search_messages` | Full-text search across all stored messages, optionally filtered by chat and/or sender. |
 | `link_status` | Report whether the daemon is paired/connected, and whether a QR pairing is pending. |
@@ -283,6 +283,24 @@ Notes:
 
 There is no sixth tool, and none of these accept parameters that reach a
 write-capable code path.
+
+## Chat segregation and contact names
+
+Every chat has a deterministic `kind` derived from its identifier: `group`
+(`@g.us`), `newsletter` (`@newsletter`), or `dm` (1:1 LID/phone chats). The
+same classification drives `list_chats`'s optional `kind` filter, so DMs,
+groups, and channels can be listed independently without relying on WhatsApp
+UI labels.
+
+Contact names are resolved across both identifiers a person may have
+(`@lid` and `@s.whatsapp.net`). The store records alias links in
+`contact_aliases` and keeps names synchronized across the whole alias group.
+Names come from history-sync conversation `name`/`displayName` fields and
+`lidJid`/`pnJid` mappings, `contacts.upsert`/`contacts.update`, live message
+`pushName`s, and `chats.phoneNumberShare` mapping events. WhatsApp does not
+send every historical contact name, so an unnamed chat simply shows `null`
+until a name arrives; `list_chats`/`get_messages` reflect the updated name as
+soon as one is learned.
 
 ## Data storage
 

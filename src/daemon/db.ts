@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { DATA_DIR, DB_PATH } from "../common/paths.js";
-import type { ChatSummary, StoredMessage } from "../common/ipcProtocol.js";
+import type { ChatKind, ChatSummary, StoredMessage } from "../common/ipcProtocol.js";
 
 // Sensitive data (WhatsApp credentials and plaintext message history) lives
 // under data/. Create it owner-only and inherit 0600 for all files written by
@@ -36,6 +36,15 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS contacts (
     jid TEXT PRIMARY KEY,
     name TEXT NOT NULL
+  );
+
+  -- Links alternate identifiers for the same person (@lid and
+  -- @s.whatsapp.net). Both directions are stored so a name learned under
+  -- either identifier resolves for all of that person's identifiers.
+  CREATE TABLE IF NOT EXISTS contact_aliases (
+    jid TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    PRIMARY KEY (jid, alias)
   );
 
   CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages (chat_id, timestamp);
@@ -90,10 +99,102 @@ const upsertContactStmt = db.prepare(`
   INSERT INTO contacts (jid, name) VALUES (@jid, @name)
   ON CONFLICT(jid) DO UPDATE SET name = excluded.name
 `);
+const getContactStmt = db.prepare(`SELECT name FROM contacts WHERE jid = ?`);
+const insertContactAliasStmt = db.prepare(
+  `INSERT OR IGNORE INTO contact_aliases (jid, alias) VALUES (?, ?)`
+);
+const listContactAliasesStmt = db.prepare(
+  `SELECT alias FROM contact_aliases WHERE jid = ?`
+);
+const allContactsStmt = db.prepare(`SELECT jid, name FROM contacts`);
 
-/** Remember a display name for a JID (phone-number JID or @lid alike). */
-export function upsertContact(jid: string, name: string): void {
-  upsertContactStmt.run({ jid, name });
+const applyContactTx = db.transaction(
+  (rawJids: string[], preferredName: string | null): { jids: string[]; name: string | null } => {
+    const ids = [...new Set(rawJids.filter((j) => typeof j === "string" && j.length > 0))];
+    if (!ids.length) return { jids: [], name: null };
+
+    // Record every known pair of identifiers for this contact.
+    for (const a of ids) {
+      for (const b of ids) {
+        if (a !== b) insertContactAliasStmt.run(a, b);
+      }
+    }
+
+    // Walk alias links (transitively) so a name attached to one identifier
+    // is propagated to every known alternate identifier.
+    const group = new Set<string>(ids);
+    const queue = [...ids];
+    while (queue.length) {
+      const jid = queue.pop()!;
+      for (const row of listContactAliasesStmt.all(jid) as Array<{ alias: string }>) {
+        if (!group.has(row.alias)) {
+          group.add(row.alias);
+          queue.push(row.alias);
+        }
+      }
+    }
+
+    let name = preferredName;
+    if (!name) {
+      for (const jid of group) {
+        const row = getContactStmt.get(jid) as { name: string } | undefined;
+        if (row?.name) {
+          name = row.name;
+          break;
+        }
+      }
+    }
+    if (name) {
+      for (const jid of group) upsertContactStmt.run({ jid, name });
+    }
+    return { jids: [...group], name: name ?? null };
+  }
+);
+
+/**
+ * Record a display name and/or identifier links for one or more JIDs.
+ * If `preferredName` is null, an existing name on any linked identifier is
+ * propagated instead. Returns the full alias group and resolved name.
+ */
+export function applyContact(
+  jids: string[],
+  preferredName: string | null = null
+): { jids: string[]; name: string | null } {
+  return applyContactTx(jids, preferredName);
+}
+
+export function listContactNames(): Array<{ jid: string; name: string }> {
+  return allContactsStmt.all() as Array<{ jid: string; name: string }>;
+}
+
+/** Safe aggregate counters for contact-sync diagnostics (no PII). */
+export function contactStats(): {
+  contactsKnown: number;
+  directChatsTotal: number;
+  directChatsNamed: number;
+} {
+  const isDirectSql = `id NOT LIKE '%@g.us' AND id NOT LIKE '%@newsletter'`;
+  const contactsKnown = (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM contacts WHERE jid NOT LIKE '%@g.us' AND jid NOT LIKE '%@newsletter'`
+      )
+      .get() as { n: number }
+  ).n;
+  const directChatsTotal = (
+    db.prepare(`SELECT COUNT(*) AS n FROM chats WHERE ${isDirectSql}`).get() as { n: number }
+  ).n;
+  const directChatsNamed = (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM chats c
+         LEFT JOIN contacts ct ON ct.jid = c.id
+         WHERE c.id NOT LIKE '%@g.us' AND c.id NOT LIKE '%@newsletter'
+           AND COALESCE(ct.name, c.name) IS NOT NULL`
+      )
+      .get() as { n: number }
+  ).n;
+  return { contactsKnown, directChatsTotal, directChatsNamed };
 }
 
 const insertMessageStmt = db.prepare(`
@@ -137,19 +238,33 @@ export function countMessages(): number {
 
 // --- Read-only query helpers (used by IPC handlers) ---------------------
 
-export function listChats(limit = 200): ChatSummary[] {
+export const CHAT_KIND_SQL = `CASE
+  WHEN c.id LIKE '%@g.us' THEN 'group'
+  WHEN c.id LIKE '%@newsletter' THEN 'newsletter'
+  ELSE 'dm'
+END`;
+
+function normalizeChatKind(kind: unknown): ChatKind | "all" {
+  return kind === "dm" || kind === "group" || kind === "newsletter" ? kind : "all";
+}
+
+export function listChats(limit = 200, kind: unknown = "all"): ChatSummary[] {
+  const limitN = Math.min(Math.max(limit, 1), 500);
+  const requestedKind = normalizeChatKind(kind);
   const rows = db
     .prepare(
       `SELECT c.id AS id, COALESCE(ct.name, c.name) AS name, c.is_group AS isGroup,
-              c.last_message_ts AS lastMessageTimestamp
+              ${CHAT_KIND_SQL} AS kind, c.last_message_ts AS lastMessageTimestamp
        FROM chats c
        LEFT JOIN contacts ct ON ct.jid = c.id
+       WHERE (@kind = 'all' OR ${CHAT_KIND_SQL} = @kind)
        ORDER BY COALESCE(c.last_message_ts, 0) DESC
        LIMIT @limit`
     )
-    .all({ limit }) as Array<{
+    .all({ limit: limitN, kind: requestedKind }) as Array<{
     id: string;
     name: string | null;
+    kind: ChatKind;
     isGroup: number;
     lastMessageTimestamp: number | null;
   }>;
@@ -157,6 +272,7 @@ export function listChats(limit = 200): ChatSummary[] {
   return rows.map((r) => ({
     id: r.id,
     name: r.name,
+    kind: r.kind,
     isGroup: !!r.isGroup,
     lastMessageTimestamp: r.lastMessageTimestamp,
   }));
